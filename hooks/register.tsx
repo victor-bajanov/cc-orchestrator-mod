@@ -7,6 +7,7 @@ import type { ToolDetail } from './detail'
 import {
   ACTIVITY_MAX,
   HANDOVER_CLAUSE,
+  NOTES_MAX,
   activityLine,
   addShell,
   adoptChildren,
@@ -35,6 +36,7 @@ import {
   pickUpShells,
   recordStep,
   replacementPrompt,
+  reportedNotePaths,
   respawnFailedNotice,
   resumePrompt,
   rosterMarkdown,
@@ -815,7 +817,16 @@ async function startHandover($: $, id: string, why: string) {
     const notePath = notePathFor(await runDir($), r, attempt)
     const now = await $.clock.now()
     await update($, agentsAtom, l =>
-      patch(l, id, { status: 'handing-over', notePath, handoverAt: now, handovers: attempt, handoverVia: undefined }),
+      patch(l, id, {
+        status: 'handing-over',
+        notePath,
+        handoverAt: now,
+        handovers: attempt,
+        handoverVia: undefined,
+        // Each attempt starts afresh: no candidates, and no asked path of an earlier attempt.
+        reportedNotes: undefined,
+        askedNotePath: undefined,
+      }),
     )
     if (r.status === 'idle') return await sendHandover($, id, why)
     // A message would wait in a busy teammate's inbox until its turn ends: it rides on the next tool result instead.
@@ -999,11 +1010,13 @@ async function registeredName($: $, id: string, requested: string | undefined) {
 /** A respawn that did not start a replacement: marks the gap, saves the brief, and tells the parent, the person and the log. Never throws. */
 async function respawnFailed($: $, old: AgentRow, reason: string) {
   try {
-    await update($, agentsAtom, l => patch(l, old.id, { status: 'respawn-failed', ...DISARMED }))
+    // Never handed over again automatically: a wake past the threshold would only loop.
+    await update($, agentsAtom, l => patch(l, old.id, { status: 'respawn-failed', noHandover: true, ...DISARMED }))
     let briefPath: string | undefined
     if (old.brief && old.notePath) {
       try {
-        briefPath = briefPathFor(old.notePath)
+        // Beside the asked path, in the run folder, though the note itself was reported elsewhere.
+        briefPath = briefPathFor(old.askedNotePath ?? old.notePath)
         await $.fs.write(briefPath, replacementPrompt(old.brief, old.notePath))
       } catch {
         briefPath = undefined
@@ -1146,6 +1159,32 @@ async function respawn($: $, old: AgentRow) {
 }
 
 // ---- check-in and reports ---------------------------------------------
+
+/**
+ * While an agent is handing over (or stalled), keeps the absolute .md paths its SendMessage or SubagentHandback names,
+ * as candidates for its note (its final reply is read at its end). Never throws; never touches the call's result.
+ */
+async function noteReportedPaths($: $, agentId: string, tool: string, args: Record<string, unknown>) {
+  try {
+    if (tool !== 'SendMessage' && tool !== 'SubagentHandback') return
+    const r = (await read($, agentsAtom)).find(a => a.id === agentId)
+    if (r?.status !== 'handing-over' && r?.status !== 'stalled') return
+    // Only once the HANDOVER was seen: read before its attach, so the call whose result carries it is left out.
+    if (r.handoverVia === undefined) return
+    const found = reportedNotePaths([String(args.message ?? args.report ?? '')])
+    if (found.length === 0) return
+    const had = r.reportedNotes ?? []
+    const kept = [...had, ...found.filter(p => !had.includes(p))].slice(-NOTES_MAX)
+    await update($, agentsAtom, l => patch(l, agentId, { reportedNotes: kept }))
+    await persist($)
+  } catch (err) {
+    try {
+      $.ui.log(`orchestrator: reported note path not kept: ${String(err)}`)
+    } catch {
+      // nothing more
+    }
+  }
+}
 
 /** A tool call's own arguments: beside the envelope keys on `e`, or under `e.input` on an engine that nests them. */
 const argsOf = (e: object): Record<string, unknown> => {
@@ -1453,6 +1492,41 @@ async function forwardAnswer($: $, r: AgentRow, answer: string, reason: string) 
   }
 }
 
+/**
+ * A handing-over agent's note: the asked path when it exists (as before); else the first path it named, in its final
+ * reply, then its messages since the HANDOVER (`reportedNotePaths`), that exists and is not empty (read and trimmed).
+ * Never another agent's note (`notePath`/`askedNotePath` of any other row) nor the asked path itself. Undefined when none. Never throws.
+ */
+async function handoverNote($: $, r: AgentRow, answer: string): Promise<string | undefined> {
+  try {
+    if (r.notePath && (await $.fs.exists(r.notePath))) return r.notePath
+  } catch {
+    // An unreadable asked path is no note: the reported ones may still be.
+  }
+  // Its own paths count only once it has seen the HANDOVER: before that, a path in its reply is its work's, not a note.
+  if (r.handoverVia === undefined) return undefined
+  let candidates: string[]
+  try {
+    // Another agent's note is never taken: a replacement naming its predecessor's note would hand over from it.
+    const others = (await read($, agentsAtom))
+      .filter(a => a.id !== r.id)
+      .flatMap(a => [a.notePath, a.askedNotePath])
+      .filter((p): p is string => typeof p === 'string')
+    candidates = reportedNotePaths([answer, ...(r.reportedNotes ?? [])], [...(r.notePath ? [r.notePath] : []), ...others])
+  } catch {
+    return undefined
+  }
+  for (const p of candidates) {
+    try {
+      if (!(await $.fs.exists(p))) continue
+      if ((await $.fs.read(p)).trim() !== '') return p
+    } catch {
+      // Unreadable (a directory, say): the next one.
+    }
+  }
+  return undefined
+}
+
 async function onAgentEnd($: $, id: string, answer: string, reason = 'answer') {
   const r = (await read($, agentsAtom)).find(a => a.id === id)
   if (!r) return
@@ -1464,21 +1538,39 @@ async function onAgentEnd($: $, id: string, answer: string, reason = 'answer') {
   )
   // A stalled handover is settled by its end like any other: by the note, if it wrote one late.
   if (r.status === 'handing-over' || r.status === 'stalled') {
-    if (r.notePath && (await $.fs.exists(r.notePath))) {
+    const note = await handoverNote($, r, answer)
+    if (note) {
+      // A note at a path it reported: replacement, notice and roster follow it; the asked path is kept beside it.
+      const moved: Partial<AgentRow> = note !== r.notePath ? { notePath: note, askedNotePath: r.notePath } : {}
       // Disarmed here too, so no check-in fires about it when nothing respawns it; respawn reads `r`, still armed.
-      await update($, agentsAtom, l => patch(l, id, { status: 'replaced', ...DISARMED }))
-      await log($, `${label(r)} handed over (${r.notePath})`)
+      await update($, agentsAtom, l => patch(l, id, { status: 'replaced', ...moved, ...DISARMED }))
+      await log(
+        $,
+        moved.notePath ? `${label(r)} handed over (${note}; reported, ${r.notePath} not written)` : `${label(r)} handed over (${r.notePath})`,
+      )
       // Queued: started from inside this registration, the replacement's run would end unseen by it.
       if (cfg.autoRespawn) {
-        await enqueue($, { kind: 'respawn', agentId: id, text: '', what: `${label(r)}: respawn failed`, row: { ...r, status: 'replaced' } })
+        await enqueue($, {
+          kind: 'respawn',
+          agentId: id,
+          text: '',
+          what: `${label(r)}: respawn failed`,
+          row: { ...r, ...moved, status: 'replaced' },
+        })
       }
-    } else if (r.status === 'handing-over' && r.handoverVia !== 'message') {
-      // It finished before a tool result could carry the HANDOVER: the message wakes it to write the note.
+    } else if (r.status === 'handing-over' && r.handoverVia === undefined) {
+      // It finished before any tool result or message carried the HANDOVER: the message wakes it to write the note.
       await sendHandover($, id, 'ended before seeing it', true)
       return
     } else {
-      await update($, agentsAtom, l => patch(l, id, { status: 'done', ...DISARMED }))
-      await log($, `${label(r)} ended without writing its handover note`, 'warn')
+      // It saw the HANDOVER (or, stalled, could not be sent it) and ended without a note: never handed over again
+      // automatically, or a wake past the threshold would loop. The pane and /orch handover still can.
+      await update($, agentsAtom, l => patch(l, id, { status: 'done', noHandover: true, ...DISARMED }))
+      await log(
+        $,
+        `${label(r)} ended without writing its handover note (none at ${r.notePath}, none it named exists); not handed over again`,
+        'warn',
+      )
     }
   } else if (isActive(r)) {
     // A teammate ends a turn whenever it waits on its children: only its report or its end disarms its check-in.
@@ -2127,7 +2219,8 @@ export const register: Register = (on, options) => {
               'warn',
             )
           }
-        } else if (r && canHandOver(r)) {
+        } else if (r && canHandOver(r) && !r.noHandover) {
+          // noHandover: its handover or respawn already failed, so a wake past the threshold would only loop.
           await startHandover($, id, `at ${fmtTokens(tokens)} ≥ ${fmtTokens(cfg.agentThreshold)}`)
         }
       }
@@ -2187,6 +2280,8 @@ export const register: Register = (on, options) => {
       }
     }
     const res = await next(call)
+    // Before the deny branch: a refused handback still named the note it wrote.
+    if (e.agentId !== undefined) await noteReportedPaths($, e.agentId, e.tool, argsOf(call))
     if (res.deny !== undefined) {
       // A refused call is still an action: a report before it was not the run's last (a refused report is not ok).
       if (e.agentId !== undefined) await noteReport($, e.agentId, e.tool, argsOf(call), res).catch(() => undefined)
