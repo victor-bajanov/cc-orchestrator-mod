@@ -175,6 +175,54 @@ export const adoptChildren = (rows: AgentRow[], oldId: string, newId: string): A
 export const notePathFor = (runDir: string, r: AgentRow, attempt: number): string =>
   `${runDir}/handover/${r.name ? slug(r.name) : 'agent'}-${r.id}-${attempt}.md`
 
+/** The most note candidates kept or tried for one agent. */
+export const NOTES_MAX = 10
+
+/** An absolute `.md` path in free text: not after a word, dot, slash, `~` or `-`; no spaces, quotes or brackets; not `.md.bak`. */
+const NOTE_PATH = /(?<![\w./~-])\/[^\s`'"<>()[\]{}|]*?\.md(?![\w/-]|\.\w)/gi
+
+/**
+ * The absolute `.md` paths the texts name, as note candidates: in the order of the texts, then of appearance,
+ * those containing `handover` (any case) first; leading slashes collapsed to one (`file:///a.md` gives `/a.md`);
+ * each once; `exclude`d ones and `.brief.md` files left out; at most NOTES_MAX. Relative paths are not taken.
+ */
+export const reportedNotePaths = (texts: readonly (string | undefined)[], exclude: readonly string[] = []): string[] => {
+  const seen: string[] = []
+  for (const t of texts) {
+    if (typeof t !== 'string') continue
+    for (const m of t.matchAll(NOTE_PATH)) {
+      const p = m[0].replace(/^\/{2,}/, '/')
+      if (exclude.includes(p) || seen.includes(p) || /\.brief\.md$/i.test(p)) continue
+      seen.push(p)
+    }
+  }
+  return [...seen.filter(p => /handover/i.test(p)), ...seen.filter(p => !/handover/i.test(p))].slice(0, NOTES_MAX)
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * Whether a spawn prompt names one of this agent's handover notes: its note (`notePath`), the path it was asked
+ * for (`askedNotePath`), or any path the mod's own naming gives it, `…/handover/<slug>-<id>-<n>.md`, under any run root.
+ */
+export const namesNoteOf = (prompt: string, r: Pick<AgentRow, 'id' | 'notePath' | 'askedNotePath'>): boolean => {
+  if (r.notePath && prompt.includes(r.notePath)) return true
+  if (r.askedNotePath && prompt.includes(r.askedNotePath)) return true
+  return new RegExp(`/handover/[^\\s/]*-${escapeRegExp(r.id)}-\\d+\\.md`).test(prompt)
+}
+
+/**
+ * A row a hand-started spawn may replace: a subagent asked to hand over (`handovers` ≥ 1) whose handover ended in no
+ * replacement: no `replacedBy`, not still `handing-over` (it may yet write its note), and not `replaced` while the
+ * mod's own respawn may still be on its way (autoRespawn on).
+ */
+export const awaitsReplacement = (r: AgentRow, autoRespawn: boolean): boolean =>
+  r.id !== 'main' &&
+  r.replacedBy === undefined &&
+  (r.handovers ?? 0) >= 1 &&
+  r.status !== 'handing-over' &&
+  (r.status !== 'replaced' || !autoRespawn)
+
 export const label = (r: AgentRow): string => r.name ?? (r.description || r.id)
 
 export const HANDOVER_CLAUSE = [
@@ -184,11 +232,14 @@ export const HANDOVER_CLAUSE = [
   'stop work at a safe point, write a cold-restart handover note to the path given (task, decisions made,',
   'exact state of files and tests, what is done, what remains, next concrete step, gotchas, and every live',
   'child agent you started with its name, id and state), reply with the path, and end.',
+  'If you cannot write to that path, write the note anywhere you can (e.g. your worktree) and give its',
+  'absolute path (no spaces) in your final message instead.',
 ].join('\n')
 
 export const handoverMessage = (notePath: string, isRespawned: boolean): string =>
   [
     `HANDOVER. Your context is near its ceiling. Stop at the next safe point and write your cold-restart handover note to ${notePath}.`,
+    `If you cannot write there (a permission denial, or your brief bars that folder), write it anywhere you can (e.g. your worktree) and put that absolute path (no spaces) in your final reply in place of ${notePath}.`,
     isRespawned
       ? `Then end with this final reply and nothing else: "HANDED OVER: note at ${notePath}. The orchestrator mod will spawn the replacement with my brief and tell you; no action needed unless it reports that none started."`
       : `Then end with this final reply: "HANDED OVER: note at ${notePath}. Please spawn a replacement with my original brief plus: start from the handover note at ${notePath}."`,
@@ -270,7 +321,7 @@ export const rosterMarkdown = (rows: readonly AgentRow[]): string =>
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ...rows.map(
       r =>
-        `| ${label(r)} | ${r.id} | ${r.type} | ${r.status} | ${fmtTokens(r.tokens)} | ${fmtTokens(r.peak)} | ${when(r.startedAt)} | ${r.notePath ?? ''} | ${r.replacedBy ? `→ ${r.replacedBy}` : r.replaces ? `← ${r.replaces}` : ''} |`,
+        `| ${label(r)} | ${r.id} | ${r.type} | ${r.status} | ${fmtTokens(r.tokens)} | ${fmtTokens(r.peak)} | ${when(r.startedAt)} | ${r.notePath ?? ''}${r.askedNotePath ? ' (reported)' : ''} | ${r.replacedBy ? `→ ${r.replacedBy}` : r.replaces ? `← ${r.replaces}` : ''} |`,
     ),
     '',
   ].join('\n')

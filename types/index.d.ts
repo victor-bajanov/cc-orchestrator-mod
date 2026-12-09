@@ -52,6 +52,10 @@ export type AgentRow = {
   lastActive: number
   brief?: Brief
   notePath?: string
+  /** The path the mod asked for, kept when the note was found at a path the agent reported instead (then in `notePath`). */
+  askedNotePath?: string
+  /** Absolute `.md` paths the agent named in a SendMessage or SubagentHandback since its handover started: candidates for its note. */
+  reportedNotes?: string[]
   handoverAt?: number
   /**
    * How the HANDOVER reached it: with a tool result while it ran, or as a message
@@ -68,7 +72,10 @@ export type AgentRow = {
   teammateId?: string
   /** How many handovers this row has started; numbers its note paths. */
   handovers?: number
-  /** A replacement that started too full for another handover to help: left to run. */
+  /**
+   * Never handed over again automatically: a replacement that started too full for another handover to help, or an
+   * agent whose handover failed (it ended without a note) or whose respawn failed. The pane and `/orch handover` still can.
+   */
   noHandover?: boolean
   /** Spawned in the background (false: its answer is its parent's tool result). Absent when unknown. */
   background?: boolean
