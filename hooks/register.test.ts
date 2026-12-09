@@ -6883,3 +6883,231 @@ describe('reported paths count only once the HANDOVER was seen', () => {
     expect(row(w, 'agent2')!.askedNotePath).toBeUndefined()
   })
 })
+
+describe('a replacement started by hand is linked', () => {
+  const NOTE2 = `${RUN_DIR}/handover/impl-2-agent2-1.md`
+  const START2 = `P2\n\nStart from the handover note at ${NOTE2}`
+  /** impl-2 (agent2, under agent1, with child kid agent3) saw its HANDOVER and ended without a note: `done`. */
+  const doneChild = async ($: Engine, w: World) => {
+    await family($, w)
+    await spawn($, { prompt: 'P3', name: 'kid', parentAgentId: 'agent2' })
+    await step($, 'agent3')
+    w.agents.push({ id: 'agent3', name: 'kid' }, { id: 'agent4', name: 'impl-2-2' })
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    await complete($, 'agent2', 'cannot write')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).toBe('done')
+  }
+  /** The parent's hand-started replacement for impl-2, as agent4. */
+  const replace = ($: Engine, prompt = START2, parentAgentId = 'agent1') =>
+    spawn($, { prompt, name: 'impl-2-2', parentAgentId })
+  const linked = (w: World) => {
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', replacedBy: 'agent4' }))
+    expect(row(w, 'agent4')!.replaces).toBe('agent2')
+  }
+  /** Records the `to` of each SendMessage that reaches the engine. */
+  const watchSends = (w: World) => {
+    const seen: string[] = []
+    w.toolAnswer = e => {
+      if (e.tool === 'SendMessage') seen.push(String(e.to))
+      return undefined
+    }
+    return seen
+  }
+  const wipeable = (on: Parameters<typeof world>[0]) => {
+    let wiped: Set<string> | undefined
+    on('state.get', async ($, e, next) => {
+      const res = (await next(e)) as { value?: { value: unknown; version: number } }
+      const k = (e as unknown as { key: string }).key
+      if (!wiped?.has(k) || !res.value) return res as never
+      return { value: { value: undefined, version: res.value.version } } as never
+    })
+    on('state.set', async ($, e, next) => {
+      const res = await next(e)
+      wiped?.delete((e as unknown as { key: string }).key)
+      return res
+    })
+    return () => {
+      wiped = new Set(['agents', 'log', 'mainPhase', 'runId', 'outbox', 'selectedAgent', 'transcripts', 'collapsed', 'toolView', 'pinnedLog', 'mainQueued'])
+    }
+  }
+
+  test("the parent's spawn naming the asked note links an agent that ended without one", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($)
+    linked(w)
+    expect(row(w, 'agent3')!.parentId).toBe('agent4')
+    await w.clock.settle()
+    expect(w.stops).toContain('agent2')
+  })
+
+  test("a child's SendMessage to the old name then reaches the replacement", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($)
+    const seen = watchSends(w)
+    const res = (await call($, 'agent3', 'SendMessage', { to: 'impl-2', message: 'R: green' })) as { context?: string[] }
+    expect(seen).toEqual(['impl-2-2'])
+    expect((res.context ?? []).some(c => c.includes('impl-2 was replaced by impl-2-2'))).toBe(true)
+  })
+
+  test("and a child's final answer is forwarded to the replacement", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($)
+    await complete($, 'agent3', 'kid done')
+    await complete($, undefined)
+    await w.clock.settle()
+    expect(w.sent.filter(m => m.to.includes('agent4') && m.text.includes('final report of kid'))).toHaveLength(1)
+    expect(w.sent.some(m => m.to.includes('agent2') && m.text.includes('final report of kid'))).toBe(false)
+  })
+
+  test('naming the asked path links a row whose note was reported', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.agents.push({ id: 'agent3', name: 'impl-2-2' })
+    w.spawnDeny = 'nope'
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set('/wt2/handover.md', '# note')
+    await complete($, 'agent2', 'HANDED OVER: note at /wt2/handover.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')).toEqual(
+      expect.objectContaining({ status: 'respawn-failed', notePath: '/wt2/handover.md', askedNotePath: NOTE2 }),
+    )
+    await replace($)
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', replacedBy: 'agent3' }))
+    expect(row(w, 'agent3')!.replaces).toBe('agent2')
+  })
+
+  test("naming the agent's note under another run root links it", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($, 'P2\n\nStart from the handover note at /elsewhere/handover/impl-2-agent2-1.md')
+    linked(w)
+  })
+
+  test("with autoRespawn off, the parent's own replacement is linked", { options: { autoRespawn: false } }, async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    await spawn($, { prompt: 'P3', name: 'kid', parentAgentId: 'agent2' })
+    await step($, 'agent3')
+    w.agents.push({ id: 'agent3', name: 'kid' }, { id: 'agent4', name: 'impl-2-2' })
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set(NOTE2, '# note')
+    await complete($, 'agent2', 'HANDED OVER')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).toBe('replaced')
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+    await replace($)
+    linked(w)
+  })
+
+  test('a woken old agent is linked and stopped', async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await step($, 'agent2')
+    expect(row(w, 'agent2')!.status).toBe('running')
+    await replace($)
+    linked(w)
+    await w.clock.settle()
+    expect(w.stops).toContain('agent2')
+  })
+
+  test('with several candidates, the newest handover is linked', async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    // A second child of agent1, impl-5 (agent4), also ends without a note, later.
+    await spawn($, { prompt: 'P5', name: 'impl-5', parentAgentId: 'agent1' })
+    await step($, 'agent4')
+    w.agents = [...w.agents.filter(a => a.id !== 'agent4'), { id: 'agent4', name: 'impl-5' }, { id: 'agent5', name: 'x' }]
+    await w.clock.advance(60_000)
+    w.tokens.set('agent4', 460_000)
+    await step($, 'agent4')
+    await tool($, 'agent4')
+    await complete($, 'agent4', 'cannot write')
+    await w.clock.settle()
+    expect(row(w, 'agent4')!.status).toBe('done')
+    expect(row(w, 'agent4')!.handoverAt!).toBeGreaterThan(row(w, 'agent2')!.handoverAt!)
+    // The older candidate is named first: the order in the prompt does not decide.
+    const both = `P\n\nNotes: ${NOTE2} and ${RUN_DIR}/handover/impl-5-agent4-1.md`
+    await spawn($, { prompt: both, name: 'x', parentAgentId: 'agent1' })
+    expect(row(w, 'agent4')!.replacedBy).toBe('agent5')
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+  })
+
+  for (const [what, prompt, by] of [
+    ['a prompt naming no note', 'P2', 'agent1'],
+    ["a prompt naming another agent's note", 'P2 from /r/handover/impl-2-agent22-1.md', 'agent1'],
+    ['a spawn by another agent', START2, 'agent9'],
+  ] as const) {
+    test(`not linked: ${what}`, async ($, on) => {
+      const w = world(on)
+      await doneChild($, w)
+      await replace($, prompt, by)
+      expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+      expect(row(w, 'agent2')!.status).toBe('done')
+    })
+  }
+
+  test('not linked: an agent still handing over', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.agents.push({ id: 'agent3', name: 'impl-2-2' })
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    expect(row(w, 'agent2')!.status).toBe('handing-over')
+    await replace($)
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+    expect(row(w, 'agent2')!.status).toBe('handing-over')
+  })
+
+  test("not linked: a row whose note the mod's own respawn brief names", async ($, on) => {
+    const w = world(on)
+    const NOTE1 = `${RUN_DIR}/handover/impl-1-agent1-1.md`
+    await running($, w)
+    // impl-3 (agent2, under main) is briefed with impl-1's note path before impl-1 hands over.
+    await spawn($, { prompt: `P3: read ${NOTE1} when it exists`, name: 'impl-3' })
+    await step($, 'agent2')
+    w.agents = [{ id: 'agent1', name: 'impl-1' }, { id: 'agent2', name: 'impl-3' }, { id: 'agent3', name: 'impl-3-2' }]
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    await tool($, 'agent1')
+    await complete($, 'agent1', 'cannot write')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('done')
+    // impl-3 hands over properly: the mod respawns it from a brief that names impl-1's note.
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set(`${RUN_DIR}/handover/impl-3-agent2-1.md`, '# note')
+    await complete($, 'agent2', 'HANDED OVER')
+    await w.clock.settle()
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', replacedBy: 'agent3' }))
+    expect(row(w, 'agent3')!.replaces).toBe('agent2')
+    expect(row(w, 'agent1')!.replacedBy).toBeUndefined()
+    expect(row(w, 'agent1')!.status).toBe('done')
+    expect(w.stops).not.toContain('agent1')
+  })
+
+  test('not linked: with autoRespawn on, a replaced row awaiting its respawn', async ($, on) => {
+    const w = world(on)
+    const wipe = wipeable(on)
+    await doneChild($, w)
+    const saved = JSON.parse(w.files.get(STATE)!) as { agents: AgentRow[] }
+    saved.agents = saved.agents.map(a => (a.id === 'agent2' ? { ...a, status: 'replaced' } : a))
+    w.files.set(STATE, JSON.stringify(saved))
+    wipe()
+    await step($) // restores from state.json
+    expect(row(w, 'agent2')!.status).toBe('replaced')
+    await replace($)
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+  })
+})

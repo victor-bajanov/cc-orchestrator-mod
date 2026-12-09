@@ -11,6 +11,7 @@ import {
   activityLine,
   addShell,
   adoptChildren,
+  awaitsReplacement,
   backgroundedShell,
   agentToolModel,
   briefPathFor,
@@ -28,6 +29,7 @@ import {
   mainHandoverPrompt,
   markCeiling,
   nameNotice,
+  namesNoteOf,
   newRow,
   notePathFor,
   numberSetting,
@@ -2141,15 +2143,23 @@ export const register: Register = (on, options) => {
         'warn',
       )
     }
-    // A parent's own replacement for a failed respawn names the old agent's note: link the two.
-    // Only the agent told of the gap (the old parent's latest) links it: not by name, which the engine may suffix.
-    const gap = rows.find(
-      r =>
-        r.status === 'respawn-failed' &&
-        r.notePath &&
-        e.prompt.includes(r.notePath) &&
-        (e.parentAgentId ?? 'main') === latest(rows, r.parentId ?? 'main'),
-    )
+    // A hand-started replacement for a handover that ended in none (respawn failed, ended without a note, stalled,
+    // or autoRespawn off) names one of the old agent's notes: link the two. Only the agent that would be told of the
+    // gap (the old parent's latest) links it: not by name, which the engine may suffix. The newest handover wins.
+    // The mod's own respawn (in flight in `ownCalls`) is linked by `respawn` itself, never here.
+    const by = e.parentAgentId ?? 'main'
+    const own = isOwnCall({ prompt: e.prompt }, ownCalls)
+    const gap = own
+      ? undefined
+      : rows
+          .filter(
+            r =>
+              r.id !== id &&
+              awaitsReplacement(r, cfg.autoRespawn) &&
+              namesNoteOf(e.prompt, r) &&
+              by === latest(rows, r.parentId ?? 'main'),
+          )
+          .sort((a, b) => (b.handoverAt ?? 0) - (a.handoverAt ?? 0))[0]
     if (gap) {
       await update($, agentsAtom, l =>
         adoptChildren(patch(patch(l, gap.id, { status: 'replaced', replacedBy: id }), id, { replaces: gap.id }), gap.id, id),
