@@ -46,9 +46,13 @@ import {
   transcriptView,
   watchdogDue,
   watchdogTurnEnded,
+  CACHE_TICK_MS,
+  CACHE_W,
+  cacheCell,
+  cacheTicking,
 } from './view'
 import type { SessionMessage, ToolUseSummary } from 'claude-code'
-import type { AgentRow, AgentStatus, TranscriptItem } from '../types'
+import type { AgentRow, AgentStatus, CacheMark, TranscriptItem } from '../types'
 
 const row = (over: Partial<AgentRow>): AgentRow => ({
   id: 'a1',
@@ -1175,5 +1179,67 @@ describe('terminal budget', () => {
     expect(capLines(['a', 'b'], 3)).toEqual(['a', 'b'])
     expect(capLines(['a', 'b', 'c', 'd'], 3)).toEqual(['a', 'b', '…'])
     expect(capLines(['a', 'b'], 1)).toEqual(['…'])
+  })
+})
+
+describe('cache cell', () => {
+  const row = (cache?: CacheMark, status: AgentStatus = 'running') => ({ cache, status })
+  const now = 10_000_000
+  const H = 3_600_000
+  const M5 = 300_000
+  const fits = (c: { text: string } | undefined) => {
+    expect(c).toBeDefined()
+    expect(c!.text.length).toBeLessThanOrEqual(CACHE_W)
+    return c
+  }
+
+  test('widths and tick', () => {
+    expect(CACHE_W).toBe(6)
+    expect(CACHE_TICK_MS).toBe(15_000)
+  })
+
+  test('no mark, or a replaced row, shows nothing', () => {
+    expect(cacheCell(row(), now)).toBeUndefined()
+    expect(cacheCell(row({ at: now, ttl: '1h' }, 'replaced'), now)).toBeUndefined()
+  })
+
+  test('a 1h mark counts down in whole minutes, rounded down', () => {
+    expect(fits(cacheCell(row({ at: now, ttl: '1h' }), now))).toEqual({ text: '60m/1h', color: 'success' })
+    expect(fits(cacheCell(row({ at: now - (24 * 60_000 + 30_000), ttl: '1h' }), now))).toEqual({ text: '35m/1h', color: 'success' })
+  })
+
+  test('a 5m mark: minutes, then <1m under a minute', () => {
+    expect(fits(cacheCell(row({ at: now - M5 + 3 * 60_000, ttl: '5m' }), now))).toEqual({ text: '3m/5m', color: 'success' })
+    expect(fits(cacheCell(row({ at: now - M5 + 60_000, ttl: '5m' }), now))).toEqual({ text: '1m/5m', color: 'success' })
+    expect(fits(cacheCell(row({ at: now - M5 + 59_000, ttl: '5m' }), now))).toEqual({ text: '<1m/5m', color: 'success' })
+    expect(fits(cacheCell(row({ at: now - M5 + 1, ttl: '5m' }), now))).toEqual({ text: '<1m/5m', color: 'success' })
+  })
+
+  test('a lapsed mark reads -/ttl in red', () => {
+    expect(fits(cacheCell(row({ at: now - M5, ttl: '5m' }), now))).toEqual({ text: '-/5m', color: 'error' })
+    expect(fits(cacheCell(row({ at: now - 3 * H, ttl: '1h' }), now))).toEqual({ text: '-/1h', color: 'error' })
+  })
+
+  test('a mark ahead of the clock is clamped to its full lifetime', () => {
+    expect(fits(cacheCell(row({ at: now + 10_000, ttl: '5m' }), now))).toEqual({ text: '5m/5m', color: 'success' })
+  })
+
+  test('a corrupt mark (unknown lifetime, or a time that is no number) shows nothing', () => {
+    expect(cacheCell(row({ at: now, ttl: '30m' as never }), now)).toBeUndefined()
+    expect(cacheCell(row({ at: now, ttl: 'toString' as never }), now)).toBeUndefined()
+    expect(cacheCell(row({ at: Number.NaN, ttl: '5m' }), now)).toBeUndefined()
+  })
+
+  test('a done row keeps its colour', () => {
+    expect(cacheCell(row({ at: now, ttl: '5m' }, 'done'), now)).toEqual({ text: '5m/5m', color: 'success' })
+  })
+
+  test('cacheTicking: true while some countdown is warm or lapsed less than a tick ago', () => {
+    expect(cacheTicking([], now, 15_000)).toBe(false)
+    expect(cacheTicking([row()], now, 15_000)).toBe(false)
+    expect(cacheTicking([row(), row({ at: now, ttl: '5m' })], now, 15_000)).toBe(true)
+    expect(cacheTicking([row({ at: now - M5 - 10_000, ttl: '5m' })], now, 15_000)).toBe(true)
+    expect(cacheTicking([row({ at: now - M5 - 15_000, ttl: '5m' })], now, 15_000)).toBe(false)
+    expect(cacheTicking([row({ at: now, ttl: '1h' }, 'replaced')], now, 15_000)).toBe(false)
   })
 })

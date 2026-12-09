@@ -1,6 +1,9 @@
 /** One reading of an agent's context: when, and how many tokens it held. */
 export type Sample = { t: number; tokens: number }
 
+/** A prompt cache's lifetime as the pane counts it down: when the request that set it was sent (`$.clock.now()` ms), and how long it lives. */
+export type CacheMark = { at: number; ttl: '5m' | '1h' }
+
 /** What an agent was spawned with, kept so a replacement can be spawned alike. */
 export type Brief = {
   prompt: string
@@ -52,6 +55,10 @@ export type AgentRow = {
   lastActive: number
   brief?: Brief
   notePath?: string
+  /** The path the mod asked for, kept when the note was found at a path the agent reported instead (then in `notePath`). */
+  askedNotePath?: string
+  /** Absolute `.md` paths the agent offered as its note in a SendMessage or SubagentHandback since its handover started: candidates for its note. */
+  reportedNotes?: string[]
   handoverAt?: number
   /**
    * How the HANDOVER reached it: with a tool result while it ran, or as a message
@@ -68,7 +75,11 @@ export type AgentRow = {
   teammateId?: string
   /** How many handovers this row has started; numbers its note paths. */
   handovers?: number
-  /** A replacement that started too full for another handover to help: left to run. */
+  /**
+   * Never handed over again automatically: a replacement that started too full for another handover to help, or an
+   * agent whose handover failed (it ended without a note) or whose respawn failed; until its context falls back under
+   * the threshold. The pane and `/orch handover` still can.
+   */
   noHandover?: boolean
   /** Spawned in the background (false: its answer is its parent's tool result). Absent when unknown. */
   background?: boolean
@@ -88,6 +99,11 @@ export type AgentRow = {
   model?: string
   /** Its last step's effort, as a string (`'medium'`, or a token budget such as `'32000'`). */
   effort?: string
+  /**
+   * Its prompt cache as of its last request: a subagent's from the engine's `lastRequest`, main's from its step's usage.
+   * Absent when that request named no lifetime, or none was seen: the pane then shows nothing.
+   */
+  cache?: CacheMark
   /** When a step last revived it from done: it was resumed by a message after it ended. */
   resumedAt?: number
   /** Its open background shells, and finished ones not yet picked up. */

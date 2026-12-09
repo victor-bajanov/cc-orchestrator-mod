@@ -3,8 +3,8 @@ import type { On } from 'claude-code'
 
 import type { AgentRow } from '../types'
 import { PEEK_TIMEOUT_MS, isOwnCall, isOwnOrigin, isOwnSend, liveSelection } from './register'
-import { expandCap, hhmm, terminalBase } from './view'
-import { ACTIVITY_MAX, HANDOVER_CLAUSE, nameNotice, replacementPrompt } from './core'
+import { CACHE_TICK_MS, expandCap, hhmm, terminalBase } from './view'
+import { ACTIVITY_MAX, HANDOVER_CLAUSE, fmtTokens, nameNotice, replacementPrompt } from './core'
 import { PEEK_DENIED as DENIED, runnerFor } from './view'
 
 const RUN_DIR = '/repo/.orchestrator/S1'
@@ -27,7 +27,17 @@ const world = (on: On) => {
     /** Runs while /clear is in flight, as a turn the person starts before the restart finishes. */
     duringClear: undefined as (() => Promise<unknown>) | undefined,
     /** What `$.agent.list()` answers. */
-    agents: [] as { id: string; name?: string; teammateId?: string; status?: string }[],
+    agents: [] as {
+      id: string
+      name?: string
+      teammateId?: string
+      status?: string
+      lastRequest?: { at: number; model: string; cacheTtl?: '5m' | '1h' }
+    }[],
+    /** When set, each step's usage splits its cache write by lifetime (a newer engine); `creation`/`read` override the totals. */
+    usageCache: undefined as undefined | { e5: number; e1: number; creation?: number; read?: number },
+    /** Each `$.ui.invalidate` event, in order. */
+    invalidates: [] as string[],
     /** The `teammateId` the next `agent.spawn` answers with, once (the list need not give it). */
     nextTeammateId: undefined as string | undefined,
     closed: [] as string[],
@@ -113,6 +123,8 @@ const world = (on: On) => {
     tailFails: new Set<string>(),
     /** Each path `fs.read` was asked for, in order. */
     reads: [] as string[],
+    /** The `mtimeMs` `fs.stat` answers per path (0 when unset: older than any HANDOVER). */
+    mtimes: new Map<string, number>(),
   }
   mock.env(on, { HOME: '/home/u' })
   mock.store(on)
@@ -236,7 +248,7 @@ const world = (on: On) => {
   on('fs.stat', ($, e) => {
     const text = w.files.get(e.path)
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
-    return { value: { kind: 'file', size: text.length, mtimeMs: 0, isLink: false } }
+    return { value: { kind: 'file', size: text.length, mtimeMs: w.mtimes.get(e.path) ?? 0, isLink: false } }
   })
   on('ui.log', ($, e) => {
     if (w.logFails) throw new Error('log broke')
@@ -246,6 +258,10 @@ const world = (on: On) => {
   })
   on('ui.toast', ($, e) => {
     w.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.invalidate', ($, e) => {
+    w.invalidates.push(e.event)
     return { value: undefined }
   })
   on('ui.copy', ($, e) => {
@@ -283,6 +299,12 @@ const world = (on: On) => {
         cache_read_input_tokens: tokens - 10,
         output_tokens: 50,
         model: w.usageModel,
+        ...(w.usageCache && {
+          ephemeral_5m_input_tokens: w.usageCache.e5,
+          ephemeral_1h_input_tokens: w.usageCache.e1,
+          cache_creation_input_tokens: w.usageCache.creation ?? w.usageCache.e5 + w.usageCache.e1,
+          cache_read_input_tokens: w.usageCache.read ?? tokens - 10 - (w.usageCache.creation ?? w.usageCache.e5 + w.usageCache.e1),
+        }),
       },
     }
   })
@@ -6438,11 +6460,13 @@ describe('background shells: grace and ceiling nudges', () => {
     expect(warned('m1')).toHaveLength(1)
   })
 
-  test('shellCeilingMinutes 0 never nudges', { options: { shellCeilingMinutes: 0 } }, async ($, on) => {
+  // A day of 15 s and 30 s timers is ~11,500 waits: well past the default 5 s on a busy machine.
+  test('shellCeilingMinutes 0 never nudges', { options: { shellCeilingMinutes: 0 }, timeoutMs: 20_000 }, async ($, on) => {
     const w = world(on)
     await family($, w)
     await bgBash($, w, 'agent2', 'b1')
-    await poll(w, 24 * 3_600_000)
+    // A day, in 2-hour steps: one 24-hour advance fires more timer waits than the mock clock allows at once.
+    for (let h = 0; h < 24; h += 2) await poll(w, 2 * 3_600_000)
     await drained($, w)
     expect(nudges(w)).toEqual([])
     expect(row(w, 'agent2')!.shells![0]!.ceilingNudged).toBeUndefined()
@@ -6584,5 +6608,908 @@ describe('background shells: grace and ceiling nudges', () => {
     // Nothing left due: the finished shell is dropped, the open one marked past its ceiling.
     expect(row(w, 'agent2')!.shells).toEqual([])
     expect(row(w, 'agent1')!.shells!.map(s => [s.id, s.ceilingNudged])).toEqual([['b2', true]])
+  })
+})
+
+const ASKED = `${RUN_DIR}/handover/impl-1-agent1-1.md`
+const FALLBACK = '/repo/.worktrees/t1/handover-impl-1.md'
+/** impl-1 (agent1) past the threshold, its HANDOVER carried by a tool result; that result's context. */
+const pastThreshold = async ($: Engine, w: World) => {
+  await running($, w)
+  w.tokens.set('agent1', 460_000)
+  await step($, 'agent1')
+  return (await tool($, 'agent1')).context ?? []
+}
+const activity = (w: World) => w.files.get(`${RUN_DIR}/activity.log`) ?? ''
+/** HANDOVER messages sent so far. */
+const handoverSends = (w: World) => w.sent.filter(m => m.text.includes('HANDOVER'))
+
+describe('a note at a path the agent reports', () => {
+  test('a note at a path in the final reply is taken, and the replacement starts from it', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set(FALLBACK, '# note')
+    await complete($, 'agent1', `HANDED OVER: note at ${FALLBACK}.`)
+    await w.clock.settle()
+    expect(row(w, 'agent1')).toEqual(expect.objectContaining({ status: 'replaced', notePath: FALLBACK, askedNotePath: ASKED }))
+    expect(w.spawns).toHaveLength(2)
+    expect(w.spawns[1]!.prompt).toContain(`Start from the handover note at ${FALLBACK}`)
+    expect(activity(w)).toContain(`handed over (${FALLBACK}; reported`)
+  })
+
+  test('the parent is told the reported note', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set('/wt2/handover.md', '# note')
+    await complete($, 'agent2', 'HANDED OVER: note at /wt2/handover.md')
+    await w.clock.settle()
+    const told = w.sent.filter(m => m.to.includes('agent1'))
+    expect(told.some(m => m.text.includes('note at /wt2/handover.md') && m.text.includes('Replacement id agent3'))).toBe(true)
+  })
+
+  test('a path named in a SubagentHandback counts, though the final reply names none', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set(FALLBACK, '# note')
+    await call($, 'agent1', 'SubagentHandback', { message: `P1: handed over, note ${FALLBACK}` })
+    await complete($, 'agent1', 'done')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.notePath).toBe(FALLBACK)
+  })
+
+  test('a path named in a SendMessage counts', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set(FALLBACK, '# note')
+    await call($, 'agent1', 'SendMessage', { to: 'main', message: `note at ${FALLBACK}` })
+    await complete($, 'agent1', 'done')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.notePath).toBe(FALLBACK)
+  })
+
+  test('a path named before the HANDOVER is not kept', async ($, on) => {
+    const w = world(on)
+    await running($, w)
+    await call($, 'agent1', 'SendMessage', { to: 'main', message: `see ${FALLBACK}` })
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    await tool($, 'agent1')
+    w.files.set(FALLBACK, '# note')
+    await complete($, 'agent1', 'x')
+    await w.clock.settle()
+    await complete($, 'agent1', 'x')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('done')
+    expect(w.spawns).toHaveLength(1)
+  })
+
+  for (const [what, file, named] of [
+    ['named but not written', undefined, FALLBACK],
+    ['empty', '  \n', FALLBACK],
+    ['relative', '# note', 'notes/h.md'],
+  ] as const) {
+    test(`a missing, empty or relative path is not taken: ${what}`, async ($, on) => {
+      const w = world(on)
+      await pastThreshold($, w)
+      if (file !== undefined) w.files.set(named, file)
+      await complete($, 'agent1', `HANDED OVER: note at ${named}`)
+      await w.clock.settle()
+      await complete($, 'agent1', `HANDED OVER: note at ${named}`)
+      await w.clock.settle()
+      expect(row(w, 'agent1')!.status).toBe('done')
+      expect(row(w, 'agent1')!.noHandover).toBe(true)
+      expect(w.spawns).toHaveLength(1)
+      expect(activity(w)).toContain('ended without writing its handover note')
+    })
+  }
+
+  test('handover paths are tried first', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set('/wt/reports/P1.md', '# report')
+    w.files.set('/wt/handover.md', '# note')
+    await complete($, 'agent1', 'Report at /wt/reports/P1.md; note at /wt/handover.md')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.notePath).toBe('/wt/handover.md')
+  })
+
+  test('the asked path wins when it exists', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set(ASKED, '# note')
+    w.files.set(FALLBACK, '# other')
+    await complete($, 'agent1', `HANDED OVER: note at ${FALLBACK}`)
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.notePath).toBe(ASKED)
+    expect(row(w, 'agent1')!.askedNotePath).toBeUndefined()
+  })
+
+  test("another agent's note is never taken", async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set(ASKED, '# note')
+    await complete($, 'agent1', 'HANDED OVER')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.replaces).toBe('agent1')
+    w.tokens.set('agent2', 100_000)
+    await step($, 'agent2')
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    await complete($, 'agent2', `continued from ${ASKED}`)
+    await w.clock.settle()
+    await complete($, 'agent2', `continued from ${ASKED}`)
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).toBe('done')
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('the roster and state record a reported note', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set(FALLBACK, '# note')
+    await complete($, 'agent1', `HANDED OVER: note at ${FALLBACK}.`)
+    await w.clock.settle()
+    const roster = (await $.command.run({ command: 'orch', args: 'roster' } as never)) as { text: string }
+    expect(roster.text).toContain(`${FALLBACK} (reported)`)
+    expect(row(w, 'agent1')!.askedNotePath).toBe(ASKED)
+  })
+
+  test('a failed respawn from a reported note keeps its brief file in the run folder', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.spawnDeny = 'nope'
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set('/wt2/handover.md', '# note')
+    await complete($, 'agent2', 'HANDED OVER: note at /wt2/handover.md')
+    await w.clock.settle()
+    const briefFile = `${RUN_DIR}/handover/impl-2-agent2-1.brief.md`
+    expect(row(w, 'agent2')!.status).toBe('respawn-failed')
+    expect(w.files.get(briefFile)).toContain('/wt2/handover.md')
+    const notice = w.sent.find(m => m.to.includes('agent1') && m.text.includes('no replacement started'))
+    expect(notice?.text).toContain('/wt2/handover.md')
+    expect(notice?.text).toContain(briefFile)
+  })
+
+  test('the HANDOVER and the clause offer the fallback', async ($, on) => {
+    const w = world(on)
+    const seen = await pastThreshold($, w)
+    expect(seen.some(c => c.includes('anywhere you can'))).toBe(true)
+    expect(w.spawns[0]!.prompt).toContain('If you cannot write to that path')
+  })
+
+  test('parallel reports keep every offered path', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await Promise.all([
+      call($, 'agent1', 'SendMessage', { to: 'main', message: 'note at /a/handover-a.md' }),
+      call($, 'agent1', 'SendMessage', { to: 'main', message: 'note at /b/handover-b.md' }),
+    ])
+    const kept = row(w, 'agent1')!.reportedNotes ?? []
+    expect(kept).toHaveLength(2)
+    expect(kept).toEqual(expect.arrayContaining(['/a/handover-a.md', '/b/handover-b.md']))
+  })
+
+  test('a work file named in the final reply is not taken', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set('/repo/README.md', '# r')
+    await complete($, 'agent1', 'Updated /repo/README.md')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).not.toBe('replaced')
+    expect(row(w, 'agent1')!.notePath).toBe(ASKED)
+    expect(w.spawns).toHaveLength(1)
+  })
+
+  test('a note with no "handover" in its name is taken when the reply says so', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set('/wt/notes.md', '# note')
+    await complete($, 'agent1', 'HANDED OVER: note at /wt/notes.md.')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('replaced')
+    expect(row(w, 'agent1')!.notePath).toBe('/wt/notes.md')
+  })
+
+  test('a report named in a SendMessage after the HANDOVER is not kept', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await call($, 'agent1', 'SendMessage', { to: 'main', message: 'report at /wt/reports/P1.md' })
+    expect(row(w, 'agent1')!.reportedNotes ?? []).toEqual([])
+  })
+
+  /** impl-1 hands over to /wt/HANDOVER.md; its replacement (agent2) is then past the threshold, its HANDOVER by tool. */
+  const sharedNote = async ($: Engine, w: World) => {
+    await pastThreshold($, w)
+    w.files.set('/wt/HANDOVER.md', '# n1')
+    await complete($, 'agent1', 'HANDED OVER: note at /wt/HANDOVER.md')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.replacedBy).toBe('agent2')
+    w.tokens.set('agent2', 100_000)
+    await step($, 'agent2')
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+  }
+
+  test("a replacement that rewrites its predecessor's reported note hands over from it", async ($, on) => {
+    const w = world(on)
+    await sharedNote($, w)
+    w.files.set('/wt/HANDOVER.md', '# n2')
+    w.mtimes.set('/wt/HANDOVER.md', row(w, 'agent2')!.handoverAt!)
+    await complete($, 'agent2', 'HANDED OVER: note at /wt/HANDOVER.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', notePath: '/wt/HANDOVER.md' }))
+    expect(w.spawns).toHaveLength(3)
+  })
+
+  test('but not when it left that file unchanged', async ($, on) => {
+    const w = world(on)
+    await sharedNote($, w)
+    await complete($, 'agent2', 'HANDED OVER: note at /wt/HANDOVER.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).not.toBe('replaced')
+    expect(w.spawns).toHaveLength(2)
+  })
+})
+
+describe('no HANDOVER after a failed handover', () => {
+  /** impl-1 saw its HANDOVER in a tool result, then as a message, and ended without a note each time. */
+  const failed = async ($: Engine, w: World) => {
+    await pastThreshold($, w)
+    await complete($, 'agent1', 'cannot write')
+    await w.clock.settle()
+    await complete($, 'agent1', 'still cannot')
+    await w.clock.settle()
+  }
+
+  test('a HANDOVER that rode a tool result is sent once as a message when the turn ends without a note', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await complete($, 'agent1', 'waiting on my children')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+    expect(row(w, 'agent1')!.handoverVia).toBe('message')
+    expect(handoverSends(w)).toHaveLength(1)
+  })
+
+  test('the note written on that woken run is taken', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await complete($, 'agent1', 'waiting on my children')
+    await w.clock.settle()
+    w.files.set(ASKED, '# n')
+    await complete($, 'agent1', `HANDED OVER: note at ${ASKED}`)
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('replaced')
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('ending again without a note is final', async ($, on) => {
+    const w = world(on)
+    await failed($, w)
+    expect(row(w, 'agent1')!.status).toBe('done')
+    expect(row(w, 'agent1')!.noHandover).toBe(true)
+    expect(handoverSends(w)).toHaveLength(1)
+    await step($, 'agent1')
+    const seen = (await tool($, 'agent1')).context ?? []
+    expect(seen.some(c => c.includes('HANDOVER'))).toBe(false)
+    await w.clock.settle()
+    expect(handoverSends(w)).toHaveLength(1)
+  })
+
+  test('a failed-handover agent whose context fell back under the threshold is handed over at its next crossing', async ($, on) => {
+    const w = world(on)
+    await failed($, w)
+    w.tokens.set('agent1', 100_000)
+    await step($, 'agent1')
+    expect(row(w, 'agent1')!.noHandover).toBeUndefined()
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+    expect(row(w, 'agent1')!.handovers).toBe(2)
+    expect(row(w, 'agent1')!.notePath!.endsWith('impl-1-agent1-2.md')).toBe(true)
+  })
+
+  test('woken past the threshold, it is not handed over again', async ($, on) => {
+    const w = world(on)
+    await failed($, w)
+    await step($, 'agent1')
+    expect(row(w, 'agent1')!.status).toBe('running')
+    const seen = (await tool($, 'agent1')).context ?? []
+    expect(seen.some(c => c.includes('HANDOVER'))).toBe(false)
+    expect(row(w, 'agent1')!.handovers).toBe(1)
+    expect(row(w, 'agent1')!.notePath).toBe(ASKED)
+    await w.clock.settle()
+    expect(activity(w).split('HANDOVER goes with its next tool result')).toHaveLength(2)
+  })
+
+  test('nor after its HANDOVER came as a message', async ($, on) => {
+    const w = world(on)
+    await running($, w)
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    await complete($, 'agent1', 'stopped')
+    await w.clock.settle()
+    expect(handoverSends(w)).toHaveLength(1)
+    await complete($, 'agent1', 'still cannot')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('done')
+    await step($, 'agent1')
+    const seen = (await tool($, 'agent1')).context ?? []
+    expect(seen.some(c => c.includes('HANDOVER'))).toBe(false)
+    await w.clock.settle()
+    expect(handoverSends(w)).toHaveLength(1)
+  })
+
+  test('a respawn-failed agent woken past the threshold is not handed over again', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.spawnDeny = 'nope'
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set(`${RUN_DIR}/handover/impl-2-agent2-1.md`, '# note')
+    await complete($, 'agent2', 'HANDED OVER')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).toBe('respawn-failed')
+    expect(row(w, 'agent2')!.noHandover).toBe(true)
+    await step($, 'agent2')
+    expect(row(w, 'agent2')!.status).toBe('running')
+    const seen = (await tool($, 'agent2')).context ?? []
+    expect(seen.some(c => c.includes('HANDOVER'))).toBe(false)
+    expect(row(w, 'agent2')!.handovers).toBe(1)
+  })
+
+  test('a person can still hand it over', async ($, on) => {
+    const w = world(on)
+    await failed($, w)
+    await step($, 'agent1')
+    const res = (await $.command.run({ command: 'orch', args: 'handover impl-1' } as never)) as { text: string }
+    expect(res.text).toBe('HANDOVER sent to impl-1 (agent1).')
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+  })
+
+  test('an agent marked done by sync that never handed over is still handed over', async ($, on) => {
+    const w = world(on)
+    await running($, w)
+    w.agents = []
+    await w.clock.advance(30_000)
+    expect(row(w, 'agent1')!.status).toBe('done')
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+  })
+})
+
+describe('reported paths count only once the HANDOVER was seen', () => {
+  test('a reply naming a path before any HANDOVER reached it is sent the HANDOVER, not taken as its note', async ($, on) => {
+    const w = world(on)
+    await running($, w)
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    w.files.set('/wt/reports/T1-probe.md', '# report')
+    await complete($, 'agent1', 'T1 done; report at /wt/reports/T1-probe.md')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+    expect(w.spawns).toHaveLength(1)
+    expect(handoverSends(w)).toHaveLength(1)
+  })
+
+  test('a SendMessage whose result carries the HANDOVER is not read for paths', async ($, on) => {
+    const w = world(on)
+    await running($, w)
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    await call($, 'agent1', 'SendMessage', { to: 'main', message: 'report at /wt/reports/T1-probe.md' })
+    expect(row(w, 'agent1')!.handoverVia).toBe('tool')
+    expect(row(w, 'agent1')!.reportedNotes ?? []).toEqual([])
+  })
+
+  test('a new handover attempt forgets the last attempt’s asked path', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.spawnDeny = 'nope'
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set('/wt2/handover.md', '# note')
+    await complete($, 'agent2', 'HANDED OVER: note at /wt2/handover.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.askedNotePath).toBe(`${RUN_DIR}/handover/impl-2-agent2-1.md`)
+    await step($, 'agent2')
+    const res = (await $.command.run({ command: 'orch', args: 'handover impl-2' } as never)) as { text: string }
+    expect(res.text).toContain('HANDOVER sent')
+    expect(row(w, 'agent2')!.notePath).toBe(`${RUN_DIR}/handover/impl-2-agent2-2.md`)
+    expect(row(w, 'agent2')!.askedNotePath).toBeUndefined()
+  })
+})
+
+describe('a replacement started by hand is linked', () => {
+  const NOTE2 = `${RUN_DIR}/handover/impl-2-agent2-1.md`
+  const START2 = `P2\n\nStart from the handover note at ${NOTE2}`
+  /** impl-2 (agent2, under agent1, with child kid agent3) saw its HANDOVER and ended without a note: `done`. */
+  const doneChild = async ($: Engine, w: World) => {
+    await family($, w)
+    await spawn($, { prompt: 'P3', name: 'kid', parentAgentId: 'agent2' })
+    await step($, 'agent3')
+    w.agents.push({ id: 'agent3', name: 'kid' }, { id: 'agent4', name: 'impl-2-2' })
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    await complete($, 'agent2', 'cannot write')
+    await w.clock.settle()
+    await complete($, 'agent2', 'still cannot')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).toBe('done')
+  }
+  /** The parent's hand-started replacement for impl-2, as agent4. */
+  const replace = ($: Engine, prompt = START2, parentAgentId = 'agent1') =>
+    spawn($, { prompt, name: 'impl-2-2', parentAgentId })
+  const linked = (w: World) => {
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', replacedBy: 'agent4' }))
+    expect(row(w, 'agent4')!.replaces).toBe('agent2')
+  }
+  /** Records the `to` of each SendMessage that reaches the engine. */
+  const watchSends = (w: World) => {
+    const seen: string[] = []
+    w.toolAnswer = e => {
+      if (e.tool === 'SendMessage') seen.push(String(e.to))
+      return undefined
+    }
+    return seen
+  }
+  const wipeable = (on: Parameters<typeof world>[0]) => {
+    let wiped: Set<string> | undefined
+    on('state.get', async ($, e, next) => {
+      const res = (await next(e)) as { value?: { value: unknown; version: number } }
+      const k = (e as unknown as { key: string }).key
+      if (!wiped?.has(k) || !res.value) return res as never
+      return { value: { value: undefined, version: res.value.version } } as never
+    })
+    on('state.set', async ($, e, next) => {
+      const res = await next(e)
+      wiped?.delete((e as unknown as { key: string }).key)
+      return res
+    })
+    return () => {
+      wiped = new Set(['agents', 'log', 'mainPhase', 'runId', 'outbox', 'selectedAgent', 'transcripts', 'collapsed', 'toolView', 'pinnedLog', 'mainQueued'])
+    }
+  }
+
+  test("the parent's spawn naming the asked note links an agent that ended without one", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($)
+    linked(w)
+    expect(row(w, 'agent3')!.parentId).toBe('agent4')
+    await w.clock.settle()
+    expect(w.stops).toContain('agent2')
+  })
+
+  test("a child's SendMessage to the old name then reaches the replacement", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($)
+    const seen = watchSends(w)
+    const res = (await call($, 'agent3', 'SendMessage', { to: 'impl-2', message: 'R: green' })) as { context?: string[] }
+    expect(seen).toEqual(['impl-2-2'])
+    expect((res.context ?? []).some(c => c.includes('impl-2 was replaced by impl-2-2'))).toBe(true)
+  })
+
+  test("and a child's final answer is forwarded to the replacement", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($)
+    await complete($, 'agent3', 'kid done')
+    await complete($, undefined)
+    await w.clock.settle()
+    expect(w.sent.filter(m => m.to.includes('agent4') && m.text.includes('final report of kid'))).toHaveLength(1)
+    expect(w.sent.some(m => m.to.includes('agent2') && m.text.includes('final report of kid'))).toBe(false)
+  })
+
+  test('naming the asked path links a row whose note was reported', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.agents.push({ id: 'agent3', name: 'impl-2-2' })
+    w.spawnDeny = 'nope'
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set('/wt2/handover.md', '# note')
+    await complete($, 'agent2', 'HANDED OVER: note at /wt2/handover.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')).toEqual(
+      expect.objectContaining({ status: 'respawn-failed', notePath: '/wt2/handover.md', askedNotePath: NOTE2 }),
+    )
+    await replace($)
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', replacedBy: 'agent3' }))
+    expect(row(w, 'agent3')!.replaces).toBe('agent2')
+  })
+
+  test("naming the agent's note under another run root links it", async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await replace($, 'P2\n\nStart from the handover note at /elsewhere/handover/impl-2-agent2-1.md')
+    linked(w)
+  })
+
+  test("with autoRespawn off, the parent's own replacement is linked", { options: { autoRespawn: false } }, async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    await spawn($, { prompt: 'P3', name: 'kid', parentAgentId: 'agent2' })
+    await step($, 'agent3')
+    w.agents.push({ id: 'agent3', name: 'kid' }, { id: 'agent4', name: 'impl-2-2' })
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set(NOTE2, '# note')
+    await complete($, 'agent2', 'HANDED OVER')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).toBe('replaced')
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+    await replace($)
+    linked(w)
+  })
+
+  test('a woken old agent is linked and stopped', async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    await step($, 'agent2')
+    expect(row(w, 'agent2')!.status).toBe('running')
+    await replace($)
+    linked(w)
+    await w.clock.settle()
+    expect(w.stops).toContain('agent2')
+  })
+
+  test('with several candidates, the newest handover is linked', async ($, on) => {
+    const w = world(on)
+    await doneChild($, w)
+    // A second child of agent1, impl-5 (agent4), also ends without a note, later.
+    await spawn($, { prompt: 'P5', name: 'impl-5', parentAgentId: 'agent1' })
+    await step($, 'agent4')
+    w.agents = [...w.agents.filter(a => a.id !== 'agent4'), { id: 'agent4', name: 'impl-5' }, { id: 'agent5', name: 'x' }]
+    await w.clock.advance(60_000)
+    w.tokens.set('agent4', 460_000)
+    await step($, 'agent4')
+    await tool($, 'agent4')
+    await complete($, 'agent4', 'cannot write')
+    await w.clock.settle()
+    await complete($, 'agent4', 'still cannot')
+    await w.clock.settle()
+    expect(row(w, 'agent4')!.status).toBe('done')
+    expect(row(w, 'agent4')!.handoverAt!).toBeGreaterThan(row(w, 'agent2')!.handoverAt!)
+    // The older candidate is named first: the order in the prompt does not decide.
+    const both = `P\n\nNotes: ${NOTE2} and ${RUN_DIR}/handover/impl-5-agent4-1.md`
+    await spawn($, { prompt: both, name: 'x', parentAgentId: 'agent1' })
+    expect(row(w, 'agent4')!.replacedBy).toBe('agent5')
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+  })
+
+  for (const [what, prompt, by] of [
+    ['a prompt naming no note', 'P2', 'agent1'],
+    ["a prompt naming another agent's note", 'P2 from /r/handover/impl-2-agent22-1.md', 'agent1'],
+    ['a spawn by another agent', START2, 'agent9'],
+  ] as const) {
+    test(`not linked: ${what}`, async ($, on) => {
+      const w = world(on)
+      await doneChild($, w)
+      await replace($, prompt, by)
+      expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+      expect(row(w, 'agent2')!.status).toBe('done')
+    })
+  }
+
+  test('not linked: an agent still handing over', async ($, on) => {
+    const w = world(on)
+    await family($, w)
+    w.agents.push({ id: 'agent3', name: 'impl-2-2' })
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    expect(row(w, 'agent2')!.status).toBe('handing-over')
+    await replace($)
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+    expect(row(w, 'agent2')!.status).toBe('handing-over')
+  })
+
+  test("not linked: a row whose note the mod's own respawn brief names", async ($, on) => {
+    const w = world(on)
+    const NOTE1 = `${RUN_DIR}/handover/impl-1-agent1-1.md`
+    await running($, w)
+    // impl-3 (agent2, under main) is briefed with impl-1's note path before impl-1 hands over.
+    await spawn($, { prompt: `P3: read ${NOTE1} when it exists`, name: 'impl-3' })
+    await step($, 'agent2')
+    w.agents = [{ id: 'agent1', name: 'impl-1' }, { id: 'agent2', name: 'impl-3' }, { id: 'agent3', name: 'impl-3-2' }]
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    await tool($, 'agent1')
+    await complete($, 'agent1', 'cannot write')
+    await w.clock.settle()
+    await complete($, 'agent1', 'still cannot')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('done')
+    // impl-3 hands over properly: the mod respawns it from a brief that names impl-1's note.
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+    w.files.set(`${RUN_DIR}/handover/impl-3-agent2-1.md`, '# note')
+    await complete($, 'agent2', 'HANDED OVER')
+    await w.clock.settle()
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', replacedBy: 'agent3' }))
+    expect(row(w, 'agent3')!.replaces).toBe('agent2')
+    expect(row(w, 'agent1')!.replacedBy).toBeUndefined()
+    expect(row(w, 'agent1')!.status).toBe('done')
+    expect(w.stops).not.toContain('agent1')
+  })
+
+  test('not linked: with autoRespawn on, a replaced row awaiting its respawn', async ($, on) => {
+    const w = world(on)
+    const wipe = wipeable(on)
+    await doneChild($, w)
+    const saved = JSON.parse(w.files.get(STATE)!) as { agents: AgentRow[] }
+    saved.agents = saved.agents.map(a => (a.id === 'agent2' ? { ...a, status: 'replaced' } : a))
+    w.files.set(STATE, JSON.stringify(saved))
+    wipe()
+    await step($) // restores from state.json
+    expect(row(w, 'agent2')!.status).toBe('replaced')
+    await replace($)
+    expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+  })
+})
+
+describe('prompt cache column', () => {
+  type Drawn = { type: string; props?: Record<string, unknown>; children?: unknown[] }
+  const walk = (n: unknown): Drawn[] =>
+    n && typeof n === 'object' ? [n as Drawn, ...((n as Drawn).children ?? []).flatMap(walk)] : []
+  const own = (n: Drawn): string => (n.children ?? []).filter(c => typeof c === 'string').join('')
+  const textOf = (n: unknown): string =>
+    typeof n === 'string' ? n : n && typeof n === 'object' ? ((n as Drawn).children ?? []).map(textOf).join('') : ''
+  type Ui = Awaited<ReturnType<typeof mountPane>>
+  type Surface = 'terminal' | 'desktop'
+  const CELL = /^(\d+m|<1m|-)\/(5m|1h)$/
+  /** The row's node: the desktop's `agent:<id>` Button, the terminal's row Box keyed by id. */
+  const rowNode = async (ui: Ui, surface: Surface, id: string) =>
+    walk(await ui.drawn()).find(b => b.props?.key === (surface === 'desktop' ? `agent:${id}` : id))!
+  const rowText = async (ui: Ui, surface: Surface, id: string) => textOf(await rowNode(ui, surface, id))
+  /** The row's cache cell, as drawn: its text and colour, or undefined with none. */
+  const cacheText = async (ui: Ui, surface: Surface, id: string) => {
+    const cell = walk(await rowNode(ui, surface, id)).find(b => b.type === 'Text' && CELL.test(own(b).trim()))
+    return cell && { text: own(cell).trim(), color: cell.props?.color }
+  }
+
+  /** Main steps with its cache write split as given; answers the step's send time. */
+  const mainStep = async ($: Engine, w: World, cache: { e5: number; e1: number; creation?: number }) => {
+    w.usageCache = cache
+    const t = w.clock.now()
+    await step($)
+    return t
+  }
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    test(`main shows its derived countdown (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      const t = await mainStep($, w, { e5: 0, e1: 2000 })
+      expect(row(w, 'main')!.cache).toEqual({ at: t, ttl: '1h' })
+      await w.clock.advance(24 * 60_000 + 30_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '35m/1h', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`main's lapsed cache reads red (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await mainStep($, w, { e5: 0, e1: 2000 })
+      await w.clock.advance(61 * 60_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '-/1h', color: 'error' })
+      await ui.unmount()
+    })
+
+    test(`a read-only step renews main's mark (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await mainStep($, w, { e5: 2000, e1: 0 })
+      await w.clock.advance(4 * 60_000)
+      const t = await mainStep($, w, { e5: 0, e1: 0, creation: 0 })
+      expect(row(w, 'main')!.cache).toEqual({ at: t, ttl: '5m' })
+      const ui = await mountPane($, surface)
+      // Without the renewal it would read 1m/5m.
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '5m/5m', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`a subagent takes the engine's lastRequest after its step (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await spawn($, { prompt: 'P', name: 'impl-1' })
+      const t = w.clock.now()
+      w.agents = [{ id: 'agent1', lastRequest: { at: t, model: 'm', cacheTtl: '5m' } }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      // The mark is display data: the next step's own save carries it to state.json.
+      await step($, 'agent1')
+      expect(row(w, 'agent1')!.cache).toEqual({ at: t, ttl: '5m' })
+      await w.clock.advance(2 * 60_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'agent1')).toEqual({ text: '3m/5m', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`sync refreshes a subagent's mark with no step (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await spawn($, { prompt: 'P', name: 'impl-1' })
+      w.agents = [{ id: 'agent1' }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      const before = await mountPane($, surface)
+      expect(await cacheText(before, surface, 'agent1')).toBeUndefined()
+      await before.unmount()
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '1h' } }]
+      await w.clock.advance(30_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'agent1')).toEqual({ text: '59m/1h', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`no lifetime, no cell, and a later one with none clears it (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await spawn($, { prompt: 'P', name: 'impl-1' })
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm' } }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'agent1')).toBeUndefined()
+      expect(await rowText(ui, surface, 'agent1')).not.toMatch(/\/(5m|1h)/)
+      await ui.unmount()
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '5m' } }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      await step($, 'agent1')
+      expect(row(w, 'agent1')!.cache).toEqual(expect.objectContaining({ ttl: '5m' }))
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm' } }]
+      await w.clock.advance(30_000)
+      expect(row(w, 'agent1')!.cache).toBeUndefined()
+    })
+
+    test(`the countdown moves on a remount (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await mainStep($, w, { e5: 2000, e1: 0 })
+      const first = await mountPane($, surface)
+      expect(await cacheText(first, surface, 'main')).toEqual({ text: '5m/5m', color: 'success' })
+      await first.unmount()
+      await w.clock.advance(2 * 60_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '3m/5m', color: 'success' })
+      await ui.unmount()
+    })
+  }
+
+  test('terminal: with a mark on some row, a row without one keeps a blank 7-column cell and the timeline narrows', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    w.agents = [{ id: 'agent1' }]
+    await step($, 'agent1')
+    await mainStep($, w, { e5: 0, e1: 2000 })
+    const ui = await mountPane($, 'terminal', 100)
+    const NAME = Math.min(24, Math.max(12, Math.floor(100 * 0.25)))
+    const kids = ((await rowNode(ui, 'terminal', 'agent1')).children as Drawn[]).filter(k => k && typeof k === 'object')
+    const tokensAt = kids.findIndex(k => k.type === 'Text' && own(k).trim() === fmtTokens(row(w, 'agent1')!.tokens))
+    expect(tokensAt).toBeGreaterThan(-1)
+    expect(own(kids[tokensAt + 1]!)).toBe(' '.repeat(7))
+    expect(own(kids[kids.length - 2]!)).toHaveLength(Math.max(8, 100 - NAME - 7 - 14 - 17 - 7))
+    // The time axis starts under the timeline.
+    const axis = walk(await ui.drawn()).find(b => b.type === 'Text' && /^ +\d\d:\d\d/.test(own(b)))!
+    expect(own(axis).match(/^ */)![0]).toHaveLength(NAME + 7 + 7 + 17)
+    await ui.unmount()
+  })
+
+  test('the tick redraws only while a countdown moves', async ($, on) => {
+    const w = world(on)
+    await start($)
+    // Off the ticks' phase (every 15 s from the start), so the lapse falls between two ticks.
+    await w.clock.advance(61_000)
+    expect(w.invalidates).toEqual([])
+    await mainStep($, w, { e5: 2000, e1: 0 })
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toContain('ui.render')
+    // Just past the lapse: the next tick still redraws, so the red -/5m is drawn.
+    await w.clock.advance(5 * 60_000 - CACHE_TICK_MS + 1)
+    w.invalidates.length = 0
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toEqual(['ui.render'])
+    const ui = await mountPane($, 'terminal')
+    expect(await cacheText(ui, 'terminal', 'main')).toEqual({ text: '-/5m', color: 'error' })
+    await ui.unmount()
+    // Then no more.
+    w.invalidates.length = 0
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toEqual([])
+    await w.clock.advance(60_000)
+    expect(w.invalidates).toEqual([])
+  })
+
+  test('the tick skips the redraw while a Timeline covers the tree', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await mainStep($, w, { e5: 2000, e1: 0 })
+    const ui = await mountPane($, 'terminal')
+    await ui.press({ key: 'agent:main' })
+    w.invalidates.length = 0
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toEqual([])
+    // Back to the tree: the countdown is drawn again, so the tick redraws.
+    await ui.press({ key: 'timeline-back' })
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toContain('ui.render')
+    await ui.unmount()
+  })
+
+  test("a subagent's new mark costs its step no extra state.json write", async ($, on) => {
+    const w = world(on)
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    w.agents = [{ id: 'agent1' }]
+    await w.clock.settle()
+    let n = w.writes.length
+    await step($, 'agent1')
+    await w.clock.settle()
+    const plain = w.writes.length - n
+    w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '5m' } }]
+    n = w.writes.length
+    await step($, 'agent1')
+    await w.clock.settle()
+    expect(w.writes.length - n).toBe(plain)
+    // The mark is still drawn at once: the pane reads the rows, not state.json.
+    const pane = await mountPane($, 'terminal')
+    expect(await cacheText(pane, 'terminal', 'agent1')).toEqual({ text: '5m/5m', color: 'success' })
+    await pane.unmount()
+  })
+
+  test('a sync whose listed requests match the marks writes no rows', async ($, on) => {
+    const w = world(on)
+    let agentWrites = 0
+    on('state.set', async ($, e, next) => {
+      if ((e as unknown as { key: string }).key === 'agents') agentWrites++
+      return next(e)
+    })
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '1h' } }]
+    await step($, 'agent1')
+    await w.clock.advance(30_000)
+    await w.clock.settle()
+    agentWrites = 0
+    await w.clock.advance(30_000)
+    await w.clock.settle()
+    expect(agentWrites).toBe(0)
+  })
+
+  test('a failing agent list after a step throws nothing and leaves no mark', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    await w.clock.settle()
+    const steps = row(w, 'agent1')!.steps
+    const broken = Promise.reject(new Error('list broke'))
+    broken.catch(() => undefined)
+    w.holdList = broken
+    await step($, 'agent1')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.steps).toBe(steps + 1)
+    expect(row(w, 'agent1')!.cache).toBeUndefined()
+    w.holdList = undefined
   })
 })

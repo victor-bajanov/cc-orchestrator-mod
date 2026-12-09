@@ -1,4 +1,4 @@
-import type { AgentRow, Brief, Sample, Shell, ShellExit } from '../types'
+import type { AgentRow, Brief, CacheMark, Sample, Shell, ShellExit } from '../types'
 
 export const MAX_SAMPLES = 180
 
@@ -15,6 +15,57 @@ type Usage = {
 /** The context a response was answered over: what the next request starts from. */
 export const contextOf = (u: Usage): number =>
   (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
+
+export type CacheTtl = '5m' | '1h'
+/** The part of the engine's AgentRequest (2.1.340's `AgentInfo.lastRequest`) the cache column reads; older engines list none. */
+export type RequestCache = { at: number; cacheTtl?: CacheTtl }
+/** A step's usage with the cache-write split by lifetime, which newer engines report. */
+export type StepUsage = Usage & { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number }
+export const TTL_MS: Record<CacheTtl, number> = { '5m': 300_000, '1h': 3_600_000 }
+
+/** True for a lifetime the mod knows how long is: '5m' or '1h'. Anything else is never guessed at. */
+export const knownTtl = (ttl: unknown): ttl is CacheTtl => typeof ttl === 'string' && Object.prototype.hasOwnProperty.call(TTL_MS, ttl)
+
+/** A request's cache mark: its send time and lifetime, or none when it named no lifetime. */
+export const cacheOfRequest = (req: RequestCache | undefined): CacheMark | undefined =>
+  req && knownTtl(req.cacheTtl) ? { at: req.at, ttl: req.cacheTtl } : undefined
+
+/**
+ * A step's cache mark from its usage, sent at `at`: a write takes its named lifetime (the shorter
+ * when both); a write naming none gives none (never guessed); a read alone renews the last mark's
+ * lifetime from `at`; nothing read or written gives none.
+ */
+export const cacheOfStep = (at: number, u: StepUsage, prev?: CacheMark): CacheMark | undefined => {
+  const h1 = (u.ephemeral_1h_input_tokens ?? 0) > 0
+  const m5 = (u.ephemeral_5m_input_tokens ?? 0) > 0
+  if (m5) return { at, ttl: '5m' }
+  if (h1) return { at, ttl: '1h' }
+  if ((u.cache_creation_input_tokens ?? 0) > 0) return undefined
+  if ((u.cache_read_input_tokens ?? 0) > 0 && prev) return { at, ttl: prev.ttl }
+  return undefined
+}
+
+const sameMark = (a: CacheMark | undefined, b: CacheMark | undefined): boolean =>
+  a === b || (a !== undefined && b !== undefined && a.at === b.at && a.ttl === b.ttl)
+
+/**
+ * Subagent rows take the cache mark of their listed `lastRequest`; one with no lifetime clears it.
+ * Main, unlisted rows and rows listed with no request keep theirs. The same array when nothing changed.
+ */
+export const applyRequests = (rows: AgentRow[], listed: readonly { id: string; lastRequest?: RequestCache }[]): AgentRow[] => {
+  let changed = false
+  const next = rows.map(r => {
+    if (r.id === 'main') return r
+    const req = listed.find(a => a.id === r.id)?.lastRequest
+    if (!req) return r
+    const cache = cacheOfRequest(req)
+    if (sameMark(r.cache, cache)) return r
+    changed = true
+    const { cache: _, ...rest } = r
+    return cache ? { ...rest, cache } : rest
+  })
+  return changed ? next : rows
+}
 
 /** Halves the older half of the samples once there are too many; first and last stay. */
 const thin = (s: Sample[]): Sample[] => {
@@ -175,6 +226,95 @@ export const adoptChildren = (rows: AgentRow[], oldId: string, newId: string): A
 export const notePathFor = (runDir: string, r: AgentRow, attempt: number): string =>
   `${runDir}/handover/${r.name ? slug(r.name) : 'agent'}-${r.id}-${attempt}.md`
 
+/** The most note candidates kept or tried for one agent. */
+export const NOTES_MAX = 10
+
+/** An absolute `.md` path in free text: not after a word, dot, slash, `~` or `-`; no spaces, quotes or brackets; not `.md.bak`. */
+const NOTE_PATH = /(?<![\w./~-])\/[^\s`'"<>()[\]{}|]*?\.md(?![\w/-]|\.\w)/gi
+
+/**
+ * The absolute `.md` paths the texts name, as note candidates: in the order of the texts, then of appearance,
+ * those containing `handover` (any case) first; leading slashes collapsed to one (`file:///a.md` gives `/a.md`);
+ * each once; `exclude`d ones and `.brief.md` files left out; at most NOTES_MAX. Relative paths are not taken.
+ */
+export const reportedNotePaths = (texts: readonly (string | undefined)[], exclude: readonly string[] = []): string[] =>
+  handoverFirst(pathsIn(texts, exclude)).slice(0, NOTES_MAX)
+
+/** Every absolute `.md` path the texts name, in order, each once, leading slashes collapsed; no `exclude`d or `.brief.md` one. */
+const pathsIn = (texts: readonly (string | undefined)[], exclude: readonly string[] = []): string[] => {
+  const seen: string[] = []
+  for (const t of texts) {
+    if (typeof t !== 'string') continue
+    for (const m of t.matchAll(NOTE_PATH)) {
+      const p = m[0].replace(/^\/{2,}/, '/')
+      if (exclude.includes(p) || seen.includes(p) || /\.brief\.md$/i.test(p)) continue
+      seen.push(p)
+    }
+  }
+  return seen
+}
+
+/** The paths with `handover` (any case) in them first, otherwise in the order given. */
+const handoverFirst = (ps: readonly string[]): string[] => [
+  ...ps.filter(p => /handover/i.test(p)),
+  ...ps.filter(p => !/handover/i.test(p)),
+]
+
+const SAYS_HANDOVER = /hand(?:ed)?[\s_-]?over/i
+const SAYS_NOTE = /\bnote\b/i
+
+/**
+ * The paths of `reportedNotePaths` that a text offers as a handover note: `handover` in the path, or named on a line
+ * that, with the line before it, says handed over / handover and note (`HANDED OVER: note at …`). A work file named
+ * elsewhere in the text is not one. Same order, exclusions and cap as `reportedNotePaths`.
+ */
+export const notePathsIn = (text: string, exclude: readonly string[] = []): string[] => {
+  if (typeof text !== 'string') return []
+  const lines = text.split('\n')
+  const evidenced = lines.filter((line, i) => {
+    const both = `${lines[i - 1] ?? ''} ${line}`
+    return SAYS_HANDOVER.test(both) && SAYS_NOTE.test(both)
+  })
+  const offered = pathsIn(evidenced, exclude)
+  return handoverFirst(pathsIn([text], exclude).filter(p => /handover/i.test(p) || offered.includes(p))).slice(0, NOTES_MAX)
+}
+
+/**
+ * A handing-over agent's note candidates: the paths its final reply offers (`notePathsIn`, at most NOTES_MAX), then the
+ * ones it offered in messages (`stored`, already capped when kept), each once, `exclude`d left out, `handover` ones first.
+ */
+export const noteCandidates = (answer: string, stored: readonly string[], exclude: readonly string[] = []): string[] => {
+  const all: string[] = []
+  for (const p of [...notePathsIn(answer, exclude), ...stored]) {
+    if (typeof p === 'string' && !exclude.includes(p) && !all.includes(p)) all.push(p)
+  }
+  return handoverFirst(all)
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * Whether a spawn prompt names one of this agent's handover notes: its note (`notePath`), the path it was asked
+ * for (`askedNotePath`), or any path the mod's own naming gives it, `…/handover/<slug>-<id>-<n>.md`, under any run root.
+ */
+export const namesNoteOf = (prompt: string, r: Pick<AgentRow, 'id' | 'notePath' | 'askedNotePath'>): boolean => {
+  if (r.notePath && prompt.includes(r.notePath)) return true
+  if (r.askedNotePath && prompt.includes(r.askedNotePath)) return true
+  return new RegExp(`/handover/[^\\s/]*-${escapeRegExp(r.id)}-\\d+\\.md`).test(prompt)
+}
+
+/**
+ * A row a hand-started spawn may replace: a subagent asked to hand over (`handovers` ≥ 1) whose handover ended in no
+ * replacement: no `replacedBy`, not still `handing-over` (it may yet write its note), and not `replaced` while the
+ * mod's own respawn may still be on its way (autoRespawn on).
+ */
+export const awaitsReplacement = (r: AgentRow, autoRespawn: boolean): boolean =>
+  r.id !== 'main' &&
+  r.replacedBy === undefined &&
+  (r.handovers ?? 0) >= 1 &&
+  r.status !== 'handing-over' &&
+  (r.status !== 'replaced' || !autoRespawn)
+
 export const label = (r: AgentRow): string => r.name ?? (r.description || r.id)
 
 export const HANDOVER_CLAUSE = [
@@ -184,11 +324,14 @@ export const HANDOVER_CLAUSE = [
   'stop work at a safe point, write a cold-restart handover note to the path given (task, decisions made,',
   'exact state of files and tests, what is done, what remains, next concrete step, gotchas, and every live',
   'child agent you started with its name, id and state), reply with the path, and end.',
+  'If you cannot write to that path, write the note anywhere you can (e.g. your worktree) and give its',
+  'absolute path (no spaces) in your final message instead, as "HANDED OVER: note at <path>".',
 ].join('\n')
 
 export const handoverMessage = (notePath: string, isRespawned: boolean): string =>
   [
     `HANDOVER. Your context is near its ceiling. Stop at the next safe point and write your cold-restart handover note to ${notePath}.`,
+    `If you cannot write there (a permission denial, or your brief bars that folder), write it anywhere you can (e.g. your worktree) and put that absolute path (no spaces) in your final reply in place of ${notePath}.`,
     isRespawned
       ? `Then end with this final reply and nothing else: "HANDED OVER: note at ${notePath}. The orchestrator mod will spawn the replacement with my brief and tell you; no action needed unless it reports that none started."`
       : `Then end with this final reply: "HANDED OVER: note at ${notePath}. Please spawn a replacement with my original brief plus: start from the handover note at ${notePath}."`,
@@ -270,7 +413,7 @@ export const rosterMarkdown = (rows: readonly AgentRow[]): string =>
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ...rows.map(
       r =>
-        `| ${label(r)} | ${r.id} | ${r.type} | ${r.status} | ${fmtTokens(r.tokens)} | ${fmtTokens(r.peak)} | ${when(r.startedAt)} | ${r.notePath ?? ''} | ${r.replacedBy ? `→ ${r.replacedBy}` : r.replaces ? `← ${r.replaces}` : ''} |`,
+        `| ${label(r)} | ${r.id} | ${r.type} | ${r.status} | ${fmtTokens(r.tokens)} | ${fmtTokens(r.peak)} | ${when(r.startedAt)} | ${r.notePath ?? ''}${r.askedNotePath ? ' (reported)' : ''} | ${r.replacedBy ? `→ ${r.replacedBy}` : r.replaces ? `← ${r.replaces}` : ''} |`,
     ),
     '',
   ].join('\n')

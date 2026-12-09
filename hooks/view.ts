@@ -1,7 +1,7 @@
 import type { SessionMessage, ToolUseSummary } from 'claude-code'
 
-import type { AgentRow, AgentStatus, DisplayStatus, LogEntry, MainPhase, Sample, Transcript, TranscriptItem } from '../types'
-import { fmtTokens, hhmm, label } from './core'
+import type { AgentRow, AgentStatus, CacheMark, DisplayStatus, LogEntry, MainPhase, Sample, Transcript, TranscriptItem } from '../types'
+import { fmtTokens, hhmm, knownTtl, label, TTL_MS } from './core'
 
 export type { DisplayStatus }
 
@@ -109,6 +109,32 @@ export const modelLabel = (model?: string, effort?: string): string => {
   const e = effort ? effortAbbrev(effort) : ''
   return e ? `${name} ${e}` : name
 }
+
+/** The cache cell's widest text: `60m/1h`, `<1m/5m`. */
+export const CACHE_W = 6
+/** How often the pane is redrawn while a cache countdown moves. */
+export const CACHE_TICK_MS = 15_000
+
+/** When a mark's cache lapses. */
+const lapseOf = (c: CacheMark): number => c.at + TTL_MS[c.ttl]
+
+/**
+ * A row's prompt cache as `remaining/total` (`35m/1h`, `<1m/5m`), green while warm, `-/5m` red once
+ * lapsed. Whole minutes rounded down. Nothing with no mark, or for a replaced row (it never runs again).
+ */
+export const cacheCell = (row: Pick<AgentRow, 'cache' | 'status'>, now: number): { text: string; color: 'success' | 'error' } | undefined => {
+  const c = row.cache
+  if (!c || row.status === 'replaced' || !knownTtl(c.ttl) || !Number.isFinite(c.at)) return undefined
+  const left = Math.min(lapseOf(c) - now, TTL_MS[c.ttl])
+  if (left <= 0) return { text: `-/${c.ttl}`, color: 'error' }
+  if (left < 60_000) return { text: `<1m/${c.ttl}`, color: 'success' }
+  return { text: `${Math.floor(left / 60_000)}m/${c.ttl}`, color: 'success' }
+}
+
+/** True while some live-able row's countdown is warm, or lapsed less than a tick ago (so the red cell is drawn). */
+// Unlike cacheCell, a mark ahead of the clock is not clamped here: it only costs extra redraws.
+export const cacheTicking = (rows: readonly Pick<AgentRow, 'cache' | 'status'>[], now: number, tickMs: number): boolean =>
+  rows.some(r => r.cache !== undefined && r.status !== 'replaced' && now < lapseOf(r.cache) + tickMs)
 
 /** Statuses a child can hold that keep its idle parent waiting. */
 const BUSY: readonly AgentStatus[] = ['running', 'idle', 'handing-over']

@@ -7,12 +7,16 @@ import type { ToolDetail } from './detail'
 import {
   ACTIVITY_MAX,
   HANDOVER_CLAUSE,
+  NOTES_MAX,
   activityLine,
   addShell,
+  applyRequests,
   adoptChildren,
+  awaitsReplacement,
   backgroundedShell,
   agentToolModel,
   briefPathFor,
+  cacheOfStep,
   ceilingDue,
   ceilingNudge,
   contextOf,
@@ -27,8 +31,11 @@ import {
   mainHandoverPrompt,
   markCeiling,
   nameNotice,
+  namesNoteOf,
   newRow,
+  noteCandidates,
   notePathFor,
+  notePathsIn,
   numberSetting,
   openShells,
   orderRows,
@@ -47,9 +54,14 @@ import {
   watchdogNudge,
   wrapFill,
 } from './core'
+import type { RequestCache } from './core'
 import {
+  CACHE_TICK_MS,
+  CACHE_W,
   LIVE,
   addressFor,
+  cacheCell,
+  cacheTicking,
   capLines,
   ceilingOf,
   chartWidthPx,
@@ -815,7 +827,16 @@ async function startHandover($: $, id: string, why: string) {
     const notePath = notePathFor(await runDir($), r, attempt)
     const now = await $.clock.now()
     await update($, agentsAtom, l =>
-      patch(l, id, { status: 'handing-over', notePath, handoverAt: now, handovers: attempt, handoverVia: undefined }),
+      patch(l, id, {
+        status: 'handing-over',
+        notePath,
+        handoverAt: now,
+        handovers: attempt,
+        handoverVia: undefined,
+        // Each attempt starts afresh: no candidates, and no asked path of an earlier attempt.
+        reportedNotes: undefined,
+        askedNotePath: undefined,
+      }),
     )
     if (r.status === 'idle') return await sendHandover($, id, why)
     // A message would wait in a busy teammate's inbox until its turn ends: it rides on the next tool result instead.
@@ -996,14 +1017,48 @@ async function registeredName($: $, id: string, requested: string | undefined) {
   }
 }
 
+/**
+ * A subagent's cache mark from the engine's lastRequest, read off the step's path. The mark is display data and
+ * changes every step, so it is not saved here: the next step's or sync's save carries it, and after a reload sync
+ * reads it from the list again. Never throws.
+ */
+async function noteRequest($: $, id: string) {
+  try {
+    const info = (await $.agent.list()).find(a => a.id === id)
+    const req = info && (info as { lastRequest?: RequestCache }).lastRequest
+    if (!req) return
+    const rows = await read($, agentsAtom)
+    if (applyRequests(rows, [{ id, lastRequest: req }]) === rows) return
+    await update($, agentsAtom, l => applyRequests(l, [{ id, lastRequest: req }]))
+  } catch {
+    // the mark stays as it was; the next sync tries again
+  }
+}
+
+/** Redraws the mod's surfaces while a cache countdown moves and the tree is shown (a Timeline covers it). Never throws. */
+async function cacheTick($: $) {
+  try {
+    const rows = await read($, agentsAtom)
+    if (!cacheTicking(rows, await $.clock.now(), CACHE_TICK_MS)) return
+    // As the Pane decides: a selected row the collapse leaves visible opens its Timeline over the tree.
+    const hidden = collapseHidden(rows, await read($, collapsedAtom))
+    if (liveSelection(rows.filter(r => !hidden.has(r.id)), await read($, selectedAtom))) return
+    $.ui.invalidate('ui.render')
+  } catch {
+    // the next tick tries again
+  }
+}
+
 /** A respawn that did not start a replacement: marks the gap, saves the brief, and tells the parent, the person and the log. Never throws. */
 async function respawnFailed($: $, old: AgentRow, reason: string) {
   try {
-    await update($, agentsAtom, l => patch(l, old.id, { status: 'respawn-failed', ...DISARMED }))
+    // Never handed over again automatically: a wake past the threshold would only loop.
+    await update($, agentsAtom, l => patch(l, old.id, { status: 'respawn-failed', noHandover: true, ...DISARMED }))
     let briefPath: string | undefined
     if (old.brief && old.notePath) {
       try {
-        briefPath = briefPathFor(old.notePath)
+        // Beside the asked path, in the run folder, though the note itself was reported elsewhere.
+        briefPath = briefPathFor(old.askedNotePath ?? old.notePath)
         await $.fs.write(briefPath, replacementPrompt(old.brief, old.notePath))
       } catch {
         briefPath = undefined
@@ -1146,6 +1201,35 @@ async function respawn($: $, old: AgentRow) {
 }
 
 // ---- check-in and reports ---------------------------------------------
+
+/**
+ * While an agent is handing over (or stalled), keeps the absolute .md paths its SendMessage or SubagentHandback offers
+ * as its note (`notePathsIn`: a work file it names is not one), as candidates (its final reply is read at its end).
+ * Never throws; never touches the call's result.
+ */
+async function noteReportedPaths($: $, agentId: string, tool: string, args: Record<string, unknown>) {
+  try {
+    if (tool !== 'SendMessage' && tool !== 'SubagentHandback') return
+    const r = (await read($, agentsAtom)).find(a => a.id === agentId)
+    if (r?.status !== 'handing-over' && r?.status !== 'stalled') return
+    // Only once the HANDOVER was seen: read before its attach, so the call whose result carries it is left out.
+    if (r.handoverVia === undefined) return
+    const found = notePathsIn(String(args.message ?? args.report ?? ''))
+    if (found.length === 0) return
+    // Merged against the row as it is now: calls made in parallel each keep their paths.
+    await update($, agentsAtom, l => {
+      const had = l.find(a => a.id === agentId)?.reportedNotes ?? []
+      return patch(l, agentId, { reportedNotes: [...had, ...found.filter(p => !had.includes(p))].slice(-NOTES_MAX) })
+    })
+    await persist($)
+  } catch (err) {
+    try {
+      $.ui.log(`orchestrator: reported note path not kept: ${String(err)}`)
+    } catch {
+      // nothing more
+    }
+  }
+}
 
 /** A tool call's own arguments: beside the envelope keys on `e`, or under `e.input` on an engine that nests them. */
 const argsOf = (e: object): Record<string, unknown> => {
@@ -1453,6 +1537,47 @@ async function forwardAnswer($: $, r: AgentRow, answer: string, reason: string) 
   }
 }
 
+/**
+ * A handing-over agent's note: the asked path when it exists (as before); else the first path it offered as its note,
+ * in its final reply, then its messages since the HANDOVER (`noteCandidates`), that exists and is not empty (read and
+ * trimmed). Another agent's note (`notePath`/`askedNotePath` of any other row) only when this agent rewrote it since
+ * its HANDOVER (mtime); never the asked path itself. Undefined when none. Never throws.
+ */
+async function handoverNote($: $, r: AgentRow, answer: string): Promise<string | undefined> {
+  try {
+    if (r.notePath && (await $.fs.exists(r.notePath))) return r.notePath
+  } catch {
+    // An unreadable asked path is no note: the reported ones may still be.
+  }
+  // Its own paths count only once it has seen the HANDOVER: before that, a path in its reply is its work's, not a note.
+  if (r.handoverVia === undefined) return undefined
+  let candidates: string[]
+  let others: Set<string>
+  try {
+    others = new Set(
+      (await read($, agentsAtom))
+        .filter(a => a.id !== r.id)
+        .flatMap(a => [a.notePath, a.askedNotePath])
+        .filter((p): p is string => typeof p === 'string'),
+    )
+    candidates = noteCandidates(answer, r.reportedNotes ?? [], r.notePath ? [r.notePath] : [])
+  } catch {
+    return undefined
+  }
+  for (const p of candidates) {
+    try {
+      if (!(await $.fs.exists(p))) continue
+      // Another agent's note, unchanged since this HANDOVER, is stale: a replacement naming its predecessor's note
+      // would hand over from it. Rewritten since (a replacement reusing its predecessor's path), it is this one's.
+      if (others.has(p) && !(r.handoverAt !== undefined && (await $.fs.stat(p)).mtimeMs >= r.handoverAt)) continue
+      if ((await $.fs.read(p)).trim() !== '') return p
+    } catch {
+      // Unreadable (a directory, say): the next one.
+    }
+  }
+  return undefined
+}
+
 async function onAgentEnd($: $, id: string, answer: string, reason = 'answer') {
   const r = (await read($, agentsAtom)).find(a => a.id === id)
   if (!r) return
@@ -1464,21 +1589,41 @@ async function onAgentEnd($: $, id: string, answer: string, reason = 'answer') {
   )
   // A stalled handover is settled by its end like any other: by the note, if it wrote one late.
   if (r.status === 'handing-over' || r.status === 'stalled') {
-    if (r.notePath && (await $.fs.exists(r.notePath))) {
+    const note = await handoverNote($, r, answer)
+    if (note) {
+      // A note at a path it reported: replacement, notice and roster follow it; the asked path is kept beside it.
+      const moved: Partial<AgentRow> = note !== r.notePath ? { notePath: note, askedNotePath: r.notePath } : {}
       // Disarmed here too, so no check-in fires about it when nothing respawns it; respawn reads `r`, still armed.
-      await update($, agentsAtom, l => patch(l, id, { status: 'replaced', ...DISARMED }))
-      await log($, `${label(r)} handed over (${r.notePath})`)
+      await update($, agentsAtom, l => patch(l, id, { status: 'replaced', ...moved, ...DISARMED }))
+      await log(
+        $,
+        moved.notePath ? `${label(r)} handed over (${note}; reported, ${r.notePath} not written)` : `${label(r)} handed over (${r.notePath})`,
+      )
       // Queued: started from inside this registration, the replacement's run would end unseen by it.
       if (cfg.autoRespawn) {
-        await enqueue($, { kind: 'respawn', agentId: id, text: '', what: `${label(r)}: respawn failed`, row: { ...r, status: 'replaced' } })
+        await enqueue($, {
+          kind: 'respawn',
+          agentId: id,
+          text: '',
+          what: `${label(r)}: respawn failed`,
+          row: { ...r, ...moved, status: 'replaced' },
+        })
       }
     } else if (r.status === 'handing-over' && r.handoverVia !== 'message') {
-      // It finished before a tool result could carry the HANDOVER: the message wakes it to write the note.
-      await sendHandover($, id, 'ended before seeing it', true)
+      // No HANDOVER reached it, or one rode a tool result and it ended its turn without a note (to wait on its
+      // children, say): the message wakes it to write the note, once. A HANDOVER that came as a message and ends
+      // without one is final. Its offered paths (`reportedNotes`) are kept for that end.
+      await sendHandover($, id, r.handoverVia === 'tool' ? 'ended its turn without its note' : 'ended before seeing it', true)
       return
     } else {
-      await update($, agentsAtom, l => patch(l, id, { status: 'done', ...DISARMED }))
-      await log($, `${label(r)} ended without writing its handover note`, 'warn')
+      // It was sent the HANDOVER as a message (or, stalled, could not be) and ended without a note: never handed over
+      // again automatically, or a wake past the threshold would loop. The pane and /orch handover still can.
+      await update($, agentsAtom, l => patch(l, id, { status: 'done', noHandover: true, ...DISARMED }))
+      await log(
+        $,
+        `${label(r)} ended without writing its handover note (none at ${r.notePath}, none it named exists); not handed over again`,
+        'warn',
+      )
     }
   } else if (isActive(r)) {
     // A teammate ends a turn whenever it waits on its children: only its report or its end disarms its check-in.
@@ -1518,6 +1663,14 @@ async function sync($: $) {
       await update($, agentsAtom, l => patch(l, r.id, { status: 'done', ...DISARMED }))
       changed = true
     }
+  }
+  // Each subagent's cache mark from its listed last request: catches a renewal no step of ours saw.
+  // Read first: `update` always writes, and a write the pane read redraws it, so an unchanged sync writes nothing.
+  const requests = listedAgents as readonly { id: string; lastRequest?: RequestCache }[]
+  const current = await read($, agentsAtom)
+  if (applyRequests(current, requests) !== current) {
+    await update($, agentsAtom, l => applyRequests(l, requests))
+    changed = true
   }
   if (changed) await persist($)
   try {
@@ -1999,6 +2152,8 @@ export const register: Register = (on, options) => {
     // A (re)load starts with no handover queued: the state must not say otherwise.
     await update($, queuedAtom, () => false)
     $.clock.every(SYNC_MS, () => void sync($))
+    // Cheap: one read per tick, and a redraw only while some cache countdown moves.
+    $.clock.every(CACHE_TICK_MS, () => void cacheTick($))
     // Runs even with polling off: the shell deadlines ride it too.
     $.clock.every((cfg.shellPollSeconds || 30) * 1000, () => void shellTick($))
     return next(e)
@@ -2049,15 +2204,23 @@ export const register: Register = (on, options) => {
         'warn',
       )
     }
-    // A parent's own replacement for a failed respawn names the old agent's note: link the two.
-    // Only the agent told of the gap (the old parent's latest) links it: not by name, which the engine may suffix.
-    const gap = rows.find(
-      r =>
-        r.status === 'respawn-failed' &&
-        r.notePath &&
-        e.prompt.includes(r.notePath) &&
-        (e.parentAgentId ?? 'main') === latest(rows, r.parentId ?? 'main'),
-    )
+    // A hand-started replacement for a handover that ended in none (respawn failed, ended without a note, stalled,
+    // or autoRespawn off) names one of the old agent's notes: link the two. Only the agent that would be told of the
+    // gap (the old parent's latest) links it: not by name, which the engine may suffix. The newest handover wins.
+    // The mod's own respawn (in flight in `ownCalls`) is linked by `respawn` itself, never here.
+    const by = e.parentAgentId ?? 'main'
+    const own = isOwnCall({ prompt: e.prompt }, ownCalls)
+    const gap = own
+      ? undefined
+      : rows
+          .filter(
+            r =>
+              r.id !== id &&
+              awaitsReplacement(r, cfg.autoRespawn) &&
+              namesNoteOf(e.prompt, r) &&
+              by === latest(rows, r.parentId ?? 'main'),
+          )
+          .sort((a, b) => (b.handoverAt ?? 0) - (a.handoverAt ?? 0))[0]
     if (gap) {
       await update($, agentsAtom, l =>
         adoptChildren(patch(patch(l, gap.id, { status: 'replaced', replacedBy: id }), id, { replaces: gap.id }), gap.id, id),
@@ -2103,10 +2266,13 @@ export const register: Register = (on, options) => {
       // finished shells' notices. A stalled handover's step is the same run.
       const newRun = before !== undefined && (['idle', 'done', 'respawn-failed'] as AgentRow['status'][]).includes(before.status)
       const pickUp = (id === 'main' || newRun) && !!before?.shells?.some(s => s.exit !== undefined)
+      // Main's cache mark is derived from its step's usage; a subagent's comes from the engine's list.
+      const ranPatch = id === 'main' ? { ...ran, cache: cacheOfStep(stepStart, res.usage, before?.cache) } : ran
       await update($, agentsAtom, l => {
-        const stepped = patch(recordStep(l, { id, tokens, t: now, tools: res.toolUses.length }), id, ran)
+        const stepped = patch(recordStep(l, { id, tokens, t: now, tools: res.toolUses.length }), id, ranPatch)
         return pickUp ? pickUpShells(stepped, id, undefined, newRun ? stepStart : undefined) : stepped
       })
+      if (id !== 'main') void noteRequest($, id)
       try {
         // When the step's visible text was seen, for the transcript; synchronous, and it can cost the step nothing.
         if (res.answer) stamp(id, textKey('assistant', res.answer), now, true)
@@ -2114,7 +2280,13 @@ export const register: Register = (on, options) => {
         // A lost stamp only leaves the item's time `--:--`.
       }
       if (id === 'main') await checkMain($, tokens)
-      else if (tokens >= cfg.agentThreshold) {
+      else if (tokens < cfg.agentThreshold) {
+        // Its context fell back under the threshold (compacted): the one that failed to hand over is gone. A wake
+        // (a child's report) never shrinks it, so this cannot re-arm a done agent still past the threshold.
+        if ((await read($, agentsAtom)).find(a => a.id === id)?.noHandover) {
+          await update($, agentsAtom, l => patch(l, id, { noHandover: undefined }))
+        }
+      } else if (tokens >= cfg.agentThreshold) {
         const r = (await read($, agentsAtom)).find(a => a.id === id)
         const startedAt = r?.samples[0]?.tokens ?? 0
         if (r && r.replaces && startedAt >= cfg.agentThreshold * 0.5) {
@@ -2127,7 +2299,8 @@ export const register: Register = (on, options) => {
               'warn',
             )
           }
-        } else if (r && canHandOver(r)) {
+        } else if (r && canHandOver(r) && !r.noHandover) {
+          // noHandover: its handover or respawn already failed, so a wake past the threshold would only loop.
           await startHandover($, id, `at ${fmtTokens(tokens)} ≥ ${fmtTokens(cfg.agentThreshold)}`)
         }
       }
@@ -2187,6 +2360,8 @@ export const register: Register = (on, options) => {
       }
     }
     const res = await next(call)
+    // Before the deny branch: a refused handback still named the note it wrote.
+    if (e.agentId !== undefined) await noteReportedPaths($, e.agentId, e.tool, argsOf(call))
     if (res.deny !== undefined) {
       // A refused call is still an action: a report before it was not the run's last (a refused report is not ok).
       if (e.agentId !== undefined) await noteReport($, e.agentId, e.tool, argsOf(call), res).catch(() => undefined)
@@ -2607,6 +2782,7 @@ export const register: Register = (on, options) => {
               const shows = displayStatus(row, rows)
               const model = modelLabel(row.model ?? row.brief?.model, row.effort)
               const folded = doneMark(row.id)
+              const cache = cacheCell(row, now)
               return [
                 <Box key={`row:${row.id}`} flexDirection="row" paddingLeft={depth * 2} gap={1}>
                   {foldCell(ui, row.id)}
@@ -2619,6 +2795,7 @@ export const register: Register = (on, options) => {
                     <Text color={tone[level(row.tokens, ceiling)]}>
                       {fmtTokens(row.tokens)}/{fmtTokens(ceiling)} {pct}%{' '}
                     </Text>
+                    {cache && <Text color={cache.color}>{cache.text} </Text>}
                     <Text>{statusEmoji(shows, row.id)} </Text>
                     <Text dimColor>{shows}</Text>
                     {viewed === row.id && <Text dimColor> · in view</Text>}
@@ -2679,9 +2856,11 @@ export const register: Register = (on, options) => {
     const MODEL = 17
     // The fold cell: the disclosure glyph (or a space) and a space.
     const FOLD = 2
-    const width = Math.max(8, cols - NAME - 7 - 14 - MODEL)
     const t0 = windowStart(rows, now)
     const ordered = orderRows(visible)
+    // The cache cell: 6 columns padded, plus a space; drawn only when some row has one, so the columns line up.
+    const CACHE = ordered.some(({ row }) => cacheCell(row, now)) ? CACHE_W + 1 : 0
+    const width = Math.max(8, cols - NAME - 7 - 14 - MODEL - CACHE)
     const glyph: Record<DisplayStatus, string> = {
       running: '●',
       waiting: '◐',
@@ -2827,6 +3006,7 @@ export const register: Register = (on, options) => {
             </Text>
           )
           const model = modelLabel(row.model ?? row.brief?.model, row.effort)
+          const cache = CACHE > 0 ? cacheCell(row, now) : undefined
           return [
             <Box key={row.id}>
               <Text>{' '.repeat(indentW)}</Text>
@@ -2838,6 +3018,7 @@ export const register: Register = (on, options) => {
                 {nameCell}
               </Button>
               <Text dimColor={!live}>{fmtTokens(row.tokens).padStart(6)} </Text>
+              {CACHE > 0 && <Text color={cache?.color}>{(cache?.text ?? '').padStart(CACHE_W)} </Text>}
               <Text dimColor>{model.slice(0, MODEL - 1).padEnd(MODEL - 1)} </Text>
               <Text color={live ? tone[level(row.tokens, ceiling)] : 'subtle'}>
                 {timeline(row.samples, width, t0, now, ceiling, live)}
@@ -2849,7 +3030,7 @@ export const register: Register = (on, options) => {
           ]
         })}
         <Text dimColor>
-          {' '.repeat(NAME + 7 + MODEL)}
+          {' '.repeat(NAME + 7 + CACHE + MODEL)}
           {hhmm(t0).padEnd(Math.max(0, width - 5))}
           {hhmm(now)}
         </Text>

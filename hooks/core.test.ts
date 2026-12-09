@@ -41,8 +41,20 @@ import {
   ceilingNudge,
   goneShells,
   watchdogNudge,
+  HANDOVER_CLAUSE,
+  NOTES_MAX,
+  reportedNotePaths,
+  namesNoteOf,
+  awaitsReplacement,
+  applyRequests,
+  cacheOfRequest,
+  cacheOfStep,
+  newRow,
+  TTL_MS,
+  notePathsIn,
+  noteCandidates,
 } from './core'
-import type { AgentRow, Shell } from '../types'
+import type { AgentRow, CacheMark, Shell } from '../types'
 
 const row = (over: Partial<AgentRow>): AgentRow => ({
   id: 'a1',
@@ -227,6 +239,129 @@ describe('prompts', () => {
     expect(md).toContain('replaced')
     expect(md).toContain('/n.md')
   })
+  test('the clause offers the fallback too', () => {
+    expect(HANDOVER_CLAUSE).toContain('If you cannot write to that path')
+    expect(HANDOVER_CLAUSE).toContain('absolute path')
+  })
+  test('the clause asks for the reply that offers the note', () => {
+    expect(HANDOVER_CLAUSE).toContain('HANDED OVER: note at <path>')
+  })
+  test('the roster marks a reported note', () => {
+    const md = rosterMarkdown([
+      row({ id: 'a', notePath: '/wt/h.md', askedNotePath: '/r/h/a-1.md' }),
+      row({ id: 'b', notePath: '/n.md' }),
+    ])
+    expect(md).toContain('| /wt/h.md (reported) |')
+    expect(md).toContain('| /n.md |')
+  })
+})
+
+describe('reportedNotePaths', () => {
+  test('finds absolute .md paths, handover ones first', () => {
+    expect(
+      reportedNotePaths([
+        'HANDED OVER: note at /wt/a/notes.md. See `/wt/reports/P1-x.md` and [h](/wt/HANDOVER-1.md), /x/y.md.bak, rel/z.md, /a b.md, "/q/r.MD"',
+      ]),
+    ).toEqual(['/wt/HANDOVER-1.md', '/wt/a/notes.md', '/wt/reports/P1-x.md', '/q/r.MD'])
+  })
+  test('collapses leading slashes, skips excluded paths and brief files', () => {
+    expect(reportedNotePaths(['file:///f/g.md /n.md /r/h/x-1.brief.md'], ['/n.md'])).toEqual(['/f/g.md'])
+  })
+  test('reads the texts in order, skips non-strings, takes each path once, at most NOTES_MAX', () => {
+    expect(reportedNotePaths([undefined, '/b.md /a.md', '/a.md'])).toEqual(['/b.md', '/a.md'])
+    const many = Array.from({ length: 12 }, (_, i) => `/p/n${i}.md`).join(' ')
+    expect(reportedNotePaths([many]).length).toBe(NOTES_MAX)
+    expect(NOTES_MAX).toBe(10)
+  })
+  test('ranks handover paths first across texts, and keeps them past the NOTES_MAX cut', () => {
+    expect(reportedNotePaths(['/a.md', '/h/handover.md'])).toEqual(['/h/handover.md', '/a.md'])
+    const plain = Array.from({ length: 11 }, (_, i) => `/p/n${i}.md`).join(' ')
+    const got = reportedNotePaths([plain, '/wt/HANDOVER.md'])
+    expect(got.length).toBe(NOTES_MAX)
+    expect(got[0]).toBe('/wt/HANDOVER.md')
+  })
+  test('takes no ~ path, and leaves brief files out in any case', () => {
+    expect(reportedNotePaths(['~/notes/h.md'])).toEqual([])
+    expect(reportedNotePaths(['/r/h/X-1.BRIEF.MD /r/h/x.md'])).toEqual(['/r/h/x.md'])
+  })
+})
+
+describe('notePathsIn', () => {
+  test('a path on a "HANDED OVER: note at" line', () => {
+    expect(notePathsIn('HANDED OVER: note at /wt/notes.md.')).toEqual(['/wt/notes.md'])
+  })
+  test('a path with handover in it, but not a work file named elsewhere', () => {
+    expect(notePathsIn('Updated /repo/README.md and wrote /wt/handover-x.md')).toEqual(['/wt/handover-x.md'])
+  })
+  test('the line before counts, one line only', () => {
+    expect(notePathsIn('My handover note:\n/wt/n.md\nAlso changed /repo/a.md')).toEqual(['/wt/n.md'])
+  })
+  test('handed over without "note" is no evidence', () => {
+    expect(notePathsIn('Got the HANDOVER but my task was done; report at /wt/reports/P1.md')).toEqual([])
+  })
+  test('exclusions and brief files hold', () => {
+    expect(notePathsIn('HANDED OVER: note at /a/n.md /r/x.brief.md', ['/a/n.md'])).toEqual([])
+  })
+  test('the cap applies to offered paths, not to work files around them', () => {
+    const work = Array.from({ length: 12 }, (_, i) => `/w/f${i}.md`).join(' ')
+    expect(notePathsIn(`Updated ${work}\nHANDED OVER: note at /wt/n.md`)).toEqual(['/wt/n.md'])
+  })
+})
+
+describe('noteCandidates', () => {
+  test('a long reply drops no stored path', () => {
+    const many = Array.from({ length: 12 }, (_, i) => `/p${i + 1}.md`).join(' ')
+    const got = noteCandidates(`HANDED OVER: note at ${many}`, ['/s/notes.md'])
+    expect(got).toContain('/s/notes.md')
+    expect(got.length).toBe(NOTES_MAX + 1)
+  })
+  test('handover paths first, each once, exclusions hold', () => {
+    expect(noteCandidates('HANDED OVER: note at /a/n.md', ['/b/handover.md', '/a/n.md', '/x.md'], ['/x.md'])).toEqual([
+      '/b/handover.md',
+      '/a/n.md',
+    ])
+  })
+  test('a work file in the reply is not a candidate', () => {
+    expect(noteCandidates('Updated /repo/README.md', [])).toEqual([])
+  })
+})
+
+describe('namesNoteOf', () => {
+  const r = { id: 'agent1', notePath: '/wt/h.md', askedNotePath: '/r/S1/handover/impl-1-agent1-1.md' }
+  test('the note and the asked path', () => {
+    expect(namesNoteOf('Start from the handover note at /wt/h.md', r)).toBe(true)
+    expect(namesNoteOf('see /r/S1/handover/impl-1-agent1-1.md please', { ...r, notePath: '/elsewhere.md' })).toBe(true)
+  })
+  test("any run root by the mod's naming", () => {
+    expect(namesNoteOf('Start from /other/run/handover/impl-1-agent1-2.md', { id: 'agent1' })).toBe(true)
+    expect(namesNoteOf('Start from /other/run/handover/impl-1-agent12-1.md', { id: 'agent1' })).toBe(false)
+    expect(namesNoteOf('/r/S1/handover/impl-1-agent1-1.txt', { id: 'agent1' })).toBe(false)
+  })
+  test('unrelated prompts', () => {
+    expect(namesNoteOf('P2', r)).toBe(false)
+  })
+})
+
+describe('awaitsReplacement', () => {
+  test('a subagent asked to hand over whose handover ended in no replacement', () => {
+    for (const status of ['done', 'respawn-failed', 'stalled', 'running'] as const) {
+      expect(awaitsReplacement(row({ status, handovers: 1 }), true)).toBe(true)
+    }
+  })
+  test('not while it is still handing over (it may yet write its note)', () => {
+    expect(awaitsReplacement(row({ status: 'handing-over', handovers: 1 }), true)).toBe(false)
+    expect(awaitsReplacement(row({ status: 'handing-over', handovers: 1 }), false)).toBe(false)
+  })
+  test('never handed over, already replaced, or main', () => {
+    expect(awaitsReplacement(row({ status: 'done', handovers: 0 }), true)).toBe(false)
+    expect(awaitsReplacement(row({ status: 'done' }), true)).toBe(false)
+    expect(awaitsReplacement(row({ status: 'replaced', handovers: 1, replacedBy: 'b' }), false)).toBe(false)
+    expect(awaitsReplacement(row({ id: 'main', status: 'done', handovers: 1 }), true)).toBe(false)
+  })
+  test('a replaced row with no replacedBy only when autoRespawn is off', () => {
+    expect(awaitsReplacement(row({ status: 'replaced', handovers: 1 }), true)).toBe(false)
+    expect(awaitsReplacement(row({ status: 'replaced', handovers: 1 }), false)).toBe(true)
+  })
 })
 
 describe('timeline', () => {
@@ -298,6 +433,14 @@ describe('handoverMessage', () => {
   })
   test('tells the parent to respawn when the mod does not', () => {
     expect(handoverMessage('/n.md', false)).toContain('spawn a replacement')
+  })
+  test('offers a fallback when the path cannot be written', () => {
+    for (const respawned of [true, false]) {
+      const m = handoverMessage('/n.md', respawned)
+      expect(m).toContain('anywhere you can')
+      expect(m).toContain('absolute path')
+      expect(m).toContain('/n.md')
+    }
   })
 })
 
@@ -641,5 +784,76 @@ describe('watchdogNudge', () => {
     expect(watchdogNudge(5)).toBe(
       "[orchestrator mod] you've been idle 5 min with no running children or background commands; if you're waiting on something, check it; otherwise carry on or report.",
     )
+  })
+})
+
+describe('prompt cache marks', () => {
+  test('TTL_MS: 5m and 1h in milliseconds', () => {
+    expect(TTL_MS).toEqual({ '5m': 300_000, '1h': 3_600_000 })
+  })
+
+  test('cacheOfRequest: a lifetime gives a mark at the send time; none, or no request, gives none', () => {
+    expect(cacheOfRequest({ at: 5, cacheTtl: '1h' })).toEqual({ at: 5, ttl: '1h' })
+    expect(cacheOfRequest({ at: 5 })).toBeUndefined()
+    expect(cacheOfRequest(undefined)).toBeUndefined()
+  })
+
+  test('cacheOfRequest: a lifetime it does not know gives no mark (never guessed)', () => {
+    expect(cacheOfRequest({ at: 5, cacheTtl: '30m' as never })).toBeUndefined()
+    expect(cacheOfRequest({ at: 5, cacheTtl: 'toString' as never })).toBeUndefined()
+  })
+
+  test('cacheOfStep: a write takes its named lifetime, the shorter when both', () => {
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 50, ephemeral_1h_input_tokens: 50, ephemeral_5m_input_tokens: 0 })).toEqual({ at: 100, ttl: '1h' })
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 50, ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 50 })).toEqual({ at: 100, ttl: '5m' })
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 80, ephemeral_1h_input_tokens: 30, ephemeral_5m_input_tokens: 50 })).toEqual({ at: 100, ttl: '5m' })
+  })
+
+  test('cacheOfStep: a write with no lifetime named gives none, even with an earlier mark', () => {
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 50 }, { at: 1, ttl: '1h' })).toBeUndefined()
+  })
+
+  test("cacheOfStep: a read alone renews the last write's lifetime from this step; with none, no mark", () => {
+    expect(cacheOfStep(100, { cache_read_input_tokens: 900, cache_creation_input_tokens: 0 }, { at: 1, ttl: '1h' })).toEqual({ at: 100, ttl: '1h' })
+    expect(cacheOfStep(100, { cache_read_input_tokens: 900, cache_creation_input_tokens: 0 })).toBeUndefined()
+    expect(
+      cacheOfStep(100, { cache_read_input_tokens: 900, cache_creation_input_tokens: 0, ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, { at: 1, ttl: '5m' }),
+    ).toEqual({ at: 100, ttl: '5m' })
+  })
+
+  test('cacheOfStep: nothing read or written gives none', () => {
+    expect(cacheOfStep(100, { input_tokens: 10 }, { at: 1, ttl: '5m' })).toBeUndefined()
+  })
+
+  const marked = (id: string, cache?: CacheMark): AgentRow => ({ ...newRow(id, 0), ...(cache ? { cache } : {}) })
+
+  test("applyRequests: a listed agent takes its lastRequest's mark", () => {
+    const rows = [marked('main'), marked('a1')]
+    const out = applyRequests(rows, [{ id: 'a1', lastRequest: { at: 7, cacheTtl: '5m' } }])
+    expect(out.find(r => r.id === 'a1')!.cache).toEqual({ at: 7, ttl: '5m' })
+    expect(out[0]).toBe(rows[0])
+  })
+
+  test('applyRequests: a lastRequest with no lifetime clears an earlier mark', () => {
+    const rows = [marked('a1', { at: 1, ttl: '1h' })]
+    const out = applyRequests(rows, [{ id: 'a1', lastRequest: { at: 9 } }])
+    expect(out).not.toBe(rows)
+    expect(out[0]!.cache).toBeUndefined()
+    expect('cache' in out[0]!).toBe(false)
+  })
+
+  test('applyRequests: listed with no lastRequest, or not listed, keeps the mark; main is never touched', () => {
+    const rows = [marked('main', { at: 2, ttl: '5m' }), marked('a1', { at: 1, ttl: '1h' }), marked('a2', { at: 3, ttl: '5m' })]
+    const out = applyRequests(rows, [{ id: 'a1' }, { id: 'main', lastRequest: { at: 50, cacheTtl: '1h' } }])
+    expect(out).toBe(rows)
+    expect(out[0]!.cache).toEqual({ at: 2, ttl: '5m' })
+    expect(out[1]!.cache).toEqual({ at: 1, ttl: '1h' })
+    expect(out[2]!.cache).toEqual({ at: 3, ttl: '5m' })
+  })
+
+  test('applyRequests: nothing changed gives the same array', () => {
+    const rows = [marked('a1', { at: 7, ttl: '5m' }), marked('a2')]
+    expect(applyRequests(rows, [{ id: 'a1', lastRequest: { at: 7, cacheTtl: '5m' } }, { id: 'a2', lastRequest: { at: 8 } }])).toBe(rows)
+    expect(applyRequests(rows, [])).toBe(rows)
   })
 })
