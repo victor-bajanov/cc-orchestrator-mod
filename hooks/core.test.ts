@@ -46,8 +46,13 @@ import {
   reportedNotePaths,
   namesNoteOf,
   awaitsReplacement,
+  applyRequests,
+  cacheOfRequest,
+  cacheOfStep,
+  newRow,
+  TTL_MS,
 } from './core'
-import type { AgentRow, Shell } from '../types'
+import type { AgentRow, CacheMark, Shell } from '../types'
 
 const row = (over: Partial<AgentRow>): AgentRow => ({
   id: 'a1',
@@ -734,5 +739,76 @@ describe('watchdogNudge', () => {
     expect(watchdogNudge(5)).toBe(
       "[orchestrator mod] you've been idle 5 min with no running children or background commands; if you're waiting on something, check it; otherwise carry on or report.",
     )
+  })
+})
+
+describe('prompt cache marks', () => {
+  test('TTL_MS: 5m and 1h in milliseconds', () => {
+    expect(TTL_MS).toEqual({ '5m': 300_000, '1h': 3_600_000 })
+  })
+
+  test('cacheOfRequest: a lifetime gives a mark at the send time; none, or no request, gives none', () => {
+    expect(cacheOfRequest({ at: 5, cacheTtl: '1h' })).toEqual({ at: 5, ttl: '1h' })
+    expect(cacheOfRequest({ at: 5 })).toBeUndefined()
+    expect(cacheOfRequest(undefined)).toBeUndefined()
+  })
+
+  test('cacheOfRequest: a lifetime it does not know gives no mark (never guessed)', () => {
+    expect(cacheOfRequest({ at: 5, cacheTtl: '30m' as never })).toBeUndefined()
+    expect(cacheOfRequest({ at: 5, cacheTtl: 'toString' as never })).toBeUndefined()
+  })
+
+  test('cacheOfStep: a write takes its named lifetime, the shorter when both', () => {
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 50, ephemeral_1h_input_tokens: 50, ephemeral_5m_input_tokens: 0 })).toEqual({ at: 100, ttl: '1h' })
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 50, ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 50 })).toEqual({ at: 100, ttl: '5m' })
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 80, ephemeral_1h_input_tokens: 30, ephemeral_5m_input_tokens: 50 })).toEqual({ at: 100, ttl: '5m' })
+  })
+
+  test('cacheOfStep: a write with no lifetime named gives none, even with an earlier mark', () => {
+    expect(cacheOfStep(100, { cache_creation_input_tokens: 50 }, { at: 1, ttl: '1h' })).toBeUndefined()
+  })
+
+  test("cacheOfStep: a read alone renews the last write's lifetime from this step; with none, no mark", () => {
+    expect(cacheOfStep(100, { cache_read_input_tokens: 900, cache_creation_input_tokens: 0 }, { at: 1, ttl: '1h' })).toEqual({ at: 100, ttl: '1h' })
+    expect(cacheOfStep(100, { cache_read_input_tokens: 900, cache_creation_input_tokens: 0 })).toBeUndefined()
+    expect(
+      cacheOfStep(100, { cache_read_input_tokens: 900, cache_creation_input_tokens: 0, ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, { at: 1, ttl: '5m' }),
+    ).toEqual({ at: 100, ttl: '5m' })
+  })
+
+  test('cacheOfStep: nothing read or written gives none', () => {
+    expect(cacheOfStep(100, { input_tokens: 10 }, { at: 1, ttl: '5m' })).toBeUndefined()
+  })
+
+  const marked = (id: string, cache?: CacheMark): AgentRow => ({ ...newRow(id, 0), ...(cache ? { cache } : {}) })
+
+  test("applyRequests: a listed agent takes its lastRequest's mark", () => {
+    const rows = [marked('main'), marked('a1')]
+    const out = applyRequests(rows, [{ id: 'a1', lastRequest: { at: 7, cacheTtl: '5m' } }])
+    expect(out.find(r => r.id === 'a1')!.cache).toEqual({ at: 7, ttl: '5m' })
+    expect(out[0]).toBe(rows[0])
+  })
+
+  test('applyRequests: a lastRequest with no lifetime clears an earlier mark', () => {
+    const rows = [marked('a1', { at: 1, ttl: '1h' })]
+    const out = applyRequests(rows, [{ id: 'a1', lastRequest: { at: 9 } }])
+    expect(out).not.toBe(rows)
+    expect(out[0]!.cache).toBeUndefined()
+    expect('cache' in out[0]!).toBe(false)
+  })
+
+  test('applyRequests: listed with no lastRequest, or not listed, keeps the mark; main is never touched', () => {
+    const rows = [marked('main', { at: 2, ttl: '5m' }), marked('a1', { at: 1, ttl: '1h' }), marked('a2', { at: 3, ttl: '5m' })]
+    const out = applyRequests(rows, [{ id: 'a1' }, { id: 'main', lastRequest: { at: 50, cacheTtl: '1h' } }])
+    expect(out).toBe(rows)
+    expect(out[0]!.cache).toEqual({ at: 2, ttl: '5m' })
+    expect(out[1]!.cache).toEqual({ at: 1, ttl: '1h' })
+    expect(out[2]!.cache).toEqual({ at: 3, ttl: '5m' })
+  })
+
+  test('applyRequests: nothing changed gives the same array', () => {
+    const rows = [marked('a1', { at: 7, ttl: '5m' }), marked('a2')]
+    expect(applyRequests(rows, [{ id: 'a1', lastRequest: { at: 7, cacheTtl: '5m' } }, { id: 'a2', lastRequest: { at: 8 } }])).toBe(rows)
+    expect(applyRequests(rows, [])).toBe(rows)
   })
 })

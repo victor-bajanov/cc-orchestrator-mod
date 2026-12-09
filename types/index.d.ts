@@ -1,6 +1,9 @@
 /** One reading of an agent's context: when, and how many tokens it held. */
 export type Sample = { t: number; tokens: number }
 
+/** A prompt cache's lifetime as the pane counts it down: when the request that set it was sent (`$.clock.now()` ms), and how long it lives. */
+export type CacheMark = { at: number; ttl: '5m' | '1h' }
+
 /** What an agent was spawned with, kept so a replacement can be spawned alike. */
 export type Brief = {
   prompt: string
@@ -95,6 +98,11 @@ export type AgentRow = {
   model?: string
   /** Its last step's effort, as a string (`'medium'`, or a token budget such as `'32000'`). */
   effort?: string
+  /**
+   * Its prompt cache as of its last request: a subagent's from the engine's `lastRequest`, main's from its step's usage.
+   * Absent when that request named no lifetime, or none was seen: the pane then shows nothing.
+   */
+  cache?: CacheMark
   /** When a step last revived it from done: it was resumed by a message after it ended. */
   resumedAt?: number
   /** Its open background shells, and finished ones not yet picked up. */

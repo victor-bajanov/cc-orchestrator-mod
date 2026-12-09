@@ -1,4 +1,4 @@
-import type { AgentRow, Brief, Sample, Shell, ShellExit } from '../types'
+import type { AgentRow, Brief, CacheMark, Sample, Shell, ShellExit } from '../types'
 
 export const MAX_SAMPLES = 180
 
@@ -15,6 +15,57 @@ type Usage = {
 /** The context a response was answered over: what the next request starts from. */
 export const contextOf = (u: Usage): number =>
   (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
+
+export type CacheTtl = '5m' | '1h'
+/** The part of the engine's AgentRequest (2.1.340's `AgentInfo.lastRequest`) the cache column reads; older engines list none. */
+export type RequestCache = { at: number; cacheTtl?: CacheTtl }
+/** A step's usage with the cache-write split by lifetime, which newer engines report. */
+export type StepUsage = Usage & { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number }
+export const TTL_MS: Record<CacheTtl, number> = { '5m': 300_000, '1h': 3_600_000 }
+
+/** True for a lifetime the mod knows how long is: '5m' or '1h'. Anything else is never guessed at. */
+export const knownTtl = (ttl: unknown): ttl is CacheTtl => typeof ttl === 'string' && Object.prototype.hasOwnProperty.call(TTL_MS, ttl)
+
+/** A request's cache mark: its send time and lifetime, or none when it named no lifetime. */
+export const cacheOfRequest = (req: RequestCache | undefined): CacheMark | undefined =>
+  req && knownTtl(req.cacheTtl) ? { at: req.at, ttl: req.cacheTtl } : undefined
+
+/**
+ * A step's cache mark from its usage, sent at `at`: a write takes its named lifetime (the shorter
+ * when both); a write naming none gives none (never guessed); a read alone renews the last mark's
+ * lifetime from `at`; nothing read or written gives none.
+ */
+export const cacheOfStep = (at: number, u: StepUsage, prev?: CacheMark): CacheMark | undefined => {
+  const h1 = (u.ephemeral_1h_input_tokens ?? 0) > 0
+  const m5 = (u.ephemeral_5m_input_tokens ?? 0) > 0
+  if (m5) return { at, ttl: '5m' }
+  if (h1) return { at, ttl: '1h' }
+  if ((u.cache_creation_input_tokens ?? 0) > 0) return undefined
+  if ((u.cache_read_input_tokens ?? 0) > 0 && prev) return { at, ttl: prev.ttl }
+  return undefined
+}
+
+const sameMark = (a: CacheMark | undefined, b: CacheMark | undefined): boolean =>
+  a === b || (a !== undefined && b !== undefined && a.at === b.at && a.ttl === b.ttl)
+
+/**
+ * Subagent rows take the cache mark of their listed `lastRequest`; one with no lifetime clears it.
+ * Main, unlisted rows and rows listed with no request keep theirs. The same array when nothing changed.
+ */
+export const applyRequests = (rows: AgentRow[], listed: readonly { id: string; lastRequest?: RequestCache }[]): AgentRow[] => {
+  let changed = false
+  const next = rows.map(r => {
+    if (r.id === 'main') return r
+    const req = listed.find(a => a.id === r.id)?.lastRequest
+    if (!req) return r
+    const cache = cacheOfRequest(req)
+    if (sameMark(r.cache, cache)) return r
+    changed = true
+    const { cache: _, ...rest } = r
+    return cache ? { ...rest, cache } : rest
+  })
+  return changed ? next : rows
+}
 
 /** Halves the older half of the samples once there are too many; first and last stay. */
 const thin = (s: Sample[]): Sample[] => {
