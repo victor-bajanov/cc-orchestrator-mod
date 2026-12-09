@@ -33,14 +33,15 @@ import {
   nameNotice,
   namesNoteOf,
   newRow,
+  noteCandidates,
   notePathFor,
+  notePathsIn,
   numberSetting,
   openShells,
   orderRows,
   pickUpShells,
   recordStep,
   replacementPrompt,
-  reportedNotePaths,
   respawnFailedNotice,
   resumePrompt,
   rosterMarkdown,
@@ -1202,8 +1203,9 @@ async function respawn($: $, old: AgentRow) {
 // ---- check-in and reports ---------------------------------------------
 
 /**
- * While an agent is handing over (or stalled), keeps the absolute .md paths its SendMessage or SubagentHandback names,
- * as candidates for its note (its final reply is read at its end). Never throws; never touches the call's result.
+ * While an agent is handing over (or stalled), keeps the absolute .md paths its SendMessage or SubagentHandback offers
+ * as its note (`notePathsIn`: a work file it names is not one), as candidates (its final reply is read at its end).
+ * Never throws; never touches the call's result.
  */
 async function noteReportedPaths($: $, agentId: string, tool: string, args: Record<string, unknown>) {
   try {
@@ -1212,11 +1214,13 @@ async function noteReportedPaths($: $, agentId: string, tool: string, args: Reco
     if (r?.status !== 'handing-over' && r?.status !== 'stalled') return
     // Only once the HANDOVER was seen: read before its attach, so the call whose result carries it is left out.
     if (r.handoverVia === undefined) return
-    const found = reportedNotePaths([String(args.message ?? args.report ?? '')])
+    const found = notePathsIn(String(args.message ?? args.report ?? ''))
     if (found.length === 0) return
-    const had = r.reportedNotes ?? []
-    const kept = [...had, ...found.filter(p => !had.includes(p))].slice(-NOTES_MAX)
-    await update($, agentsAtom, l => patch(l, agentId, { reportedNotes: kept }))
+    // Merged against the row as it is now: calls made in parallel each keep their paths.
+    await update($, agentsAtom, l => {
+      const had = l.find(a => a.id === agentId)?.reportedNotes ?? []
+      return patch(l, agentId, { reportedNotes: [...had, ...found.filter(p => !had.includes(p))].slice(-NOTES_MAX) })
+    })
     await persist($)
   } catch (err) {
     try {
@@ -1534,9 +1538,10 @@ async function forwardAnswer($: $, r: AgentRow, answer: string, reason: string) 
 }
 
 /**
- * A handing-over agent's note: the asked path when it exists (as before); else the first path it named, in its final
- * reply, then its messages since the HANDOVER (`reportedNotePaths`), that exists and is not empty (read and trimmed).
- * Never another agent's note (`notePath`/`askedNotePath` of any other row) nor the asked path itself. Undefined when none. Never throws.
+ * A handing-over agent's note: the asked path when it exists (as before); else the first path it offered as its note,
+ * in its final reply, then its messages since the HANDOVER (`noteCandidates`), that exists and is not empty (read and
+ * trimmed). Another agent's note (`notePath`/`askedNotePath` of any other row) only when this agent rewrote it since
+ * its HANDOVER (mtime); never the asked path itself. Undefined when none. Never throws.
  */
 async function handoverNote($: $, r: AgentRow, answer: string): Promise<string | undefined> {
   try {
@@ -1547,19 +1552,24 @@ async function handoverNote($: $, r: AgentRow, answer: string): Promise<string |
   // Its own paths count only once it has seen the HANDOVER: before that, a path in its reply is its work's, not a note.
   if (r.handoverVia === undefined) return undefined
   let candidates: string[]
+  let others: Set<string>
   try {
-    // Another agent's note is never taken: a replacement naming its predecessor's note would hand over from it.
-    const others = (await read($, agentsAtom))
-      .filter(a => a.id !== r.id)
-      .flatMap(a => [a.notePath, a.askedNotePath])
-      .filter((p): p is string => typeof p === 'string')
-    candidates = reportedNotePaths([answer, ...(r.reportedNotes ?? [])], [...(r.notePath ? [r.notePath] : []), ...others])
+    others = new Set(
+      (await read($, agentsAtom))
+        .filter(a => a.id !== r.id)
+        .flatMap(a => [a.notePath, a.askedNotePath])
+        .filter((p): p is string => typeof p === 'string'),
+    )
+    candidates = noteCandidates(answer, r.reportedNotes ?? [], r.notePath ? [r.notePath] : [])
   } catch {
     return undefined
   }
   for (const p of candidates) {
     try {
       if (!(await $.fs.exists(p))) continue
+      // Another agent's note, unchanged since this HANDOVER, is stale: a replacement naming its predecessor's note
+      // would hand over from it. Rewritten since (a replacement reusing its predecessor's path), it is this one's.
+      if (others.has(p) && !(r.handoverAt !== undefined && (await $.fs.stat(p)).mtimeMs >= r.handoverAt)) continue
       if ((await $.fs.read(p)).trim() !== '') return p
     } catch {
       // Unreadable (a directory, say): the next one.
@@ -1599,13 +1609,15 @@ async function onAgentEnd($: $, id: string, answer: string, reason = 'answer') {
           row: { ...r, ...moved, status: 'replaced' },
         })
       }
-    } else if (r.status === 'handing-over' && r.handoverVia === undefined) {
-      // It finished before any tool result or message carried the HANDOVER: the message wakes it to write the note.
-      await sendHandover($, id, 'ended before seeing it', true)
+    } else if (r.status === 'handing-over' && r.handoverVia !== 'message') {
+      // No HANDOVER reached it, or one rode a tool result and it ended its turn without a note (to wait on its
+      // children, say): the message wakes it to write the note, once. A HANDOVER that came as a message and ends
+      // without one is final. Its offered paths (`reportedNotes`) are kept for that end.
+      await sendHandover($, id, r.handoverVia === 'tool' ? 'ended its turn without its note' : 'ended before seeing it', true)
       return
     } else {
-      // It saw the HANDOVER (or, stalled, could not be sent it) and ended without a note: never handed over again
-      // automatically, or a wake past the threshold would loop. The pane and /orch handover still can.
+      // It was sent the HANDOVER as a message (or, stalled, could not be) and ended without a note: never handed over
+      // again automatically, or a wake past the threshold would loop. The pane and /orch handover still can.
       await update($, agentsAtom, l => patch(l, id, { status: 'done', noHandover: true, ...DISARMED }))
       await log(
         $,
@@ -2268,7 +2280,13 @@ export const register: Register = (on, options) => {
         // A lost stamp only leaves the item's time `--:--`.
       }
       if (id === 'main') await checkMain($, tokens)
-      else if (tokens >= cfg.agentThreshold) {
+      else if (tokens < cfg.agentThreshold) {
+        // Its context fell back under the threshold (compacted): the one that failed to hand over is gone. A wake
+        // (a child's report) never shrinks it, so this cannot re-arm a done agent still past the threshold.
+        if ((await read($, agentsAtom)).find(a => a.id === id)?.noHandover) {
+          await update($, agentsAtom, l => patch(l, id, { noHandover: undefined }))
+        }
+      } else if (tokens >= cfg.agentThreshold) {
         const r = (await read($, agentsAtom)).find(a => a.id === id)
         const startedAt = r?.samples[0]?.tokens ?? 0
         if (r && r.replaces && startedAt >= cfg.agentThreshold * 0.5) {

@@ -123,6 +123,8 @@ const world = (on: On) => {
     tailFails: new Set<string>(),
     /** Each path `fs.read` was asked for, in order. */
     reads: [] as string[],
+    /** The `mtimeMs` `fs.stat` answers per path (0 when unset: older than any HANDOVER). */
+    mtimes: new Map<string, number>(),
   }
   mock.env(on, { HOME: '/home/u' })
   mock.store(on)
@@ -246,7 +248,7 @@ const world = (on: On) => {
   on('fs.stat', ($, e) => {
     const text = w.files.get(e.path)
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
-    return { value: { kind: 'file', size: text.length, mtimeMs: 0, isLink: false } }
+    return { value: { kind: 'file', size: text.length, mtimeMs: w.mtimes.get(e.path) ?? 0, isLink: false } }
   })
   on('ui.log', ($, e) => {
     if (w.logFails) throw new Error('log broke')
@@ -6678,6 +6680,8 @@ describe('a note at a path the agent reports', () => {
     w.files.set(FALLBACK, '# note')
     await complete($, 'agent1', 'x')
     await w.clock.settle()
+    await complete($, 'agent1', 'x')
+    await w.clock.settle()
     expect(row(w, 'agent1')!.status).toBe('done')
     expect(w.spawns).toHaveLength(1)
   })
@@ -6691,6 +6695,8 @@ describe('a note at a path the agent reports', () => {
       const w = world(on)
       await pastThreshold($, w)
       if (file !== undefined) w.files.set(named, file)
+      await complete($, 'agent1', `HANDED OVER: note at ${named}`)
+      await w.clock.settle()
       await complete($, 'agent1', `HANDED OVER: note at ${named}`)
       await w.clock.settle()
       expect(row(w, 'agent1')!.status).toBe('done')
@@ -6735,6 +6741,8 @@ describe('a note at a path the agent reports', () => {
     await tool($, 'agent2')
     await complete($, 'agent2', `continued from ${ASKED}`)
     await w.clock.settle()
+    await complete($, 'agent2', `continued from ${ASKED}`)
+    await w.clock.settle()
     expect(row(w, 'agent2')!.status).toBe('done')
     expect(w.spawns).toHaveLength(2)
   })
@@ -6774,22 +6782,138 @@ describe('a note at a path the agent reports', () => {
     expect(seen.some(c => c.includes('anywhere you can'))).toBe(true)
     expect(w.spawns[0]!.prompt).toContain('If you cannot write to that path')
   })
+
+  test('parallel reports keep every offered path', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await Promise.all([
+      call($, 'agent1', 'SendMessage', { to: 'main', message: 'note at /a/handover-a.md' }),
+      call($, 'agent1', 'SendMessage', { to: 'main', message: 'note at /b/handover-b.md' }),
+    ])
+    const kept = row(w, 'agent1')!.reportedNotes ?? []
+    expect(kept).toHaveLength(2)
+    expect(kept).toEqual(expect.arrayContaining(['/a/handover-a.md', '/b/handover-b.md']))
+  })
+
+  test('a work file named in the final reply is not taken', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set('/repo/README.md', '# r')
+    await complete($, 'agent1', 'Updated /repo/README.md')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).not.toBe('replaced')
+    expect(row(w, 'agent1')!.notePath).toBe(ASKED)
+    expect(w.spawns).toHaveLength(1)
+  })
+
+  test('a note with no "handover" in its name is taken when the reply says so', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    w.files.set('/wt/notes.md', '# note')
+    await complete($, 'agent1', 'HANDED OVER: note at /wt/notes.md.')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('replaced')
+    expect(row(w, 'agent1')!.notePath).toBe('/wt/notes.md')
+  })
+
+  test('a report named in a SendMessage after the HANDOVER is not kept', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await call($, 'agent1', 'SendMessage', { to: 'main', message: 'report at /wt/reports/P1.md' })
+    expect(row(w, 'agent1')!.reportedNotes ?? []).toEqual([])
+  })
+
+  /** impl-1 hands over to /wt/HANDOVER.md; its replacement (agent2) is then past the threshold, its HANDOVER by tool. */
+  const sharedNote = async ($: Engine, w: World) => {
+    await pastThreshold($, w)
+    w.files.set('/wt/HANDOVER.md', '# n1')
+    await complete($, 'agent1', 'HANDED OVER: note at /wt/HANDOVER.md')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.replacedBy).toBe('agent2')
+    w.tokens.set('agent2', 100_000)
+    await step($, 'agent2')
+    w.tokens.set('agent2', 460_000)
+    await step($, 'agent2')
+    await tool($, 'agent2')
+  }
+
+  test("a replacement that rewrites its predecessor's reported note hands over from it", async ($, on) => {
+    const w = world(on)
+    await sharedNote($, w)
+    w.files.set('/wt/HANDOVER.md', '# n2')
+    w.mtimes.set('/wt/HANDOVER.md', row(w, 'agent2')!.handoverAt!)
+    await complete($, 'agent2', 'HANDED OVER: note at /wt/HANDOVER.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')).toEqual(expect.objectContaining({ status: 'replaced', notePath: '/wt/HANDOVER.md' }))
+    expect(w.spawns).toHaveLength(3)
+  })
+
+  test('but not when it left that file unchanged', async ($, on) => {
+    const w = world(on)
+    await sharedNote($, w)
+    await complete($, 'agent2', 'HANDED OVER: note at /wt/HANDOVER.md')
+    await w.clock.settle()
+    expect(row(w, 'agent2')!.status).not.toBe('replaced')
+    expect(w.spawns).toHaveLength(2)
+  })
 })
 
 describe('no HANDOVER after a failed handover', () => {
-  /** impl-1 saw its HANDOVER in a tool result and ended without a note. */
+  /** impl-1 saw its HANDOVER in a tool result, then as a message, and ended without a note each time. */
   const failed = async ($: Engine, w: World) => {
     await pastThreshold($, w)
     await complete($, 'agent1', 'cannot write')
     await w.clock.settle()
+    await complete($, 'agent1', 'still cannot')
+    await w.clock.settle()
   }
 
-  test('an agent that saw its HANDOVER and ended without a note is done, and not sent it again', async ($, on) => {
+  test('a HANDOVER that rode a tool result is sent once as a message when the turn ends without a note', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await complete($, 'agent1', 'waiting on my children')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+    expect(row(w, 'agent1')!.handoverVia).toBe('message')
+    expect(handoverSends(w)).toHaveLength(1)
+  })
+
+  test('the note written on that woken run is taken', async ($, on) => {
+    const w = world(on)
+    await pastThreshold($, w)
+    await complete($, 'agent1', 'waiting on my children')
+    await w.clock.settle()
+    w.files.set(ASKED, '# n')
+    await complete($, 'agent1', `HANDED OVER: note at ${ASKED}`)
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.status).toBe('replaced')
+    expect(w.spawns).toHaveLength(2)
+  })
+
+  test('ending again without a note is final', async ($, on) => {
     const w = world(on)
     await failed($, w)
     expect(row(w, 'agent1')!.status).toBe('done')
     expect(row(w, 'agent1')!.noHandover).toBe(true)
-    expect(handoverSends(w)).toEqual([])
+    expect(handoverSends(w)).toHaveLength(1)
+    await step($, 'agent1')
+    const seen = (await tool($, 'agent1')).context ?? []
+    expect(seen.some(c => c.includes('HANDOVER'))).toBe(false)
+    await w.clock.settle()
+    expect(handoverSends(w)).toHaveLength(1)
+  })
+
+  test('a failed-handover agent whose context fell back under the threshold is handed over at its next crossing', async ($, on) => {
+    const w = world(on)
+    await failed($, w)
+    w.tokens.set('agent1', 100_000)
+    await step($, 'agent1')
+    expect(row(w, 'agent1')!.noHandover).toBeUndefined()
+    w.tokens.set('agent1', 460_000)
+    await step($, 'agent1')
+    expect(row(w, 'agent1')!.status).toBe('handing-over')
+    expect(row(w, 'agent1')!.handovers).toBe(2)
+    expect(row(w, 'agent1')!.notePath!.endsWith('impl-1-agent1-2.md')).toBe(true)
   })
 
   test('woken past the threshold, it is not handed over again', async ($, on) => {
@@ -6919,6 +7043,8 @@ describe('a replacement started by hand is linked', () => {
     await step($, 'agent2')
     await tool($, 'agent2')
     await complete($, 'agent2', 'cannot write')
+    await w.clock.settle()
+    await complete($, 'agent2', 'still cannot')
     await w.clock.settle()
     expect(row(w, 'agent2')!.status).toBe('done')
   }
@@ -7055,6 +7181,8 @@ describe('a replacement started by hand is linked', () => {
     await tool($, 'agent4')
     await complete($, 'agent4', 'cannot write')
     await w.clock.settle()
+    await complete($, 'agent4', 'still cannot')
+    await w.clock.settle()
     expect(row(w, 'agent4')!.status).toBe('done')
     expect(row(w, 'agent4')!.handoverAt!).toBeGreaterThan(row(w, 'agent2')!.handoverAt!)
     // The older candidate is named first: the order in the prompt does not decide.
@@ -7103,6 +7231,8 @@ describe('a replacement started by hand is linked', () => {
     await step($, 'agent1')
     await tool($, 'agent1')
     await complete($, 'agent1', 'cannot write')
+    await w.clock.settle()
+    await complete($, 'agent1', 'still cannot')
     await w.clock.settle()
     expect(row(w, 'agent1')!.status).toBe('done')
     // impl-3 hands over properly: the mod respawns it from a brief that names impl-1's note.

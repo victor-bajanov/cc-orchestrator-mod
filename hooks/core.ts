@@ -237,7 +237,11 @@ const NOTE_PATH = /(?<![\w./~-])\/[^\s`'"<>()[\]{}|]*?\.md(?![\w/-]|\.\w)/gi
  * those containing `handover` (any case) first; leading slashes collapsed to one (`file:///a.md` gives `/a.md`);
  * each once; `exclude`d ones and `.brief.md` files left out; at most NOTES_MAX. Relative paths are not taken.
  */
-export const reportedNotePaths = (texts: readonly (string | undefined)[], exclude: readonly string[] = []): string[] => {
+export const reportedNotePaths = (texts: readonly (string | undefined)[], exclude: readonly string[] = []): string[] =>
+  handoverFirst(pathsIn(texts, exclude)).slice(0, NOTES_MAX)
+
+/** Every absolute `.md` path the texts name, in order, each once, leading slashes collapsed; no `exclude`d or `.brief.md` one. */
+const pathsIn = (texts: readonly (string | undefined)[], exclude: readonly string[] = []): string[] => {
   const seen: string[] = []
   for (const t of texts) {
     if (typeof t !== 'string') continue
@@ -247,7 +251,44 @@ export const reportedNotePaths = (texts: readonly (string | undefined)[], exclud
       seen.push(p)
     }
   }
-  return [...seen.filter(p => /handover/i.test(p)), ...seen.filter(p => !/handover/i.test(p))].slice(0, NOTES_MAX)
+  return seen
+}
+
+/** The paths with `handover` (any case) in them first, otherwise in the order given. */
+const handoverFirst = (ps: readonly string[]): string[] => [
+  ...ps.filter(p => /handover/i.test(p)),
+  ...ps.filter(p => !/handover/i.test(p)),
+]
+
+const SAYS_HANDOVER = /hand(?:ed)?[\s_-]?over/i
+const SAYS_NOTE = /\bnote\b/i
+
+/**
+ * The paths of `reportedNotePaths` that a text offers as a handover note: `handover` in the path, or named on a line
+ * that, with the line before it, says handed over / handover and note (`HANDED OVER: note at …`). A work file named
+ * elsewhere in the text is not one. Same order, exclusions and cap as `reportedNotePaths`.
+ */
+export const notePathsIn = (text: string, exclude: readonly string[] = []): string[] => {
+  if (typeof text !== 'string') return []
+  const lines = text.split('\n')
+  const evidenced = lines.filter((line, i) => {
+    const both = `${lines[i - 1] ?? ''} ${line}`
+    return SAYS_HANDOVER.test(both) && SAYS_NOTE.test(both)
+  })
+  const offered = pathsIn(evidenced, exclude)
+  return handoverFirst(pathsIn([text], exclude).filter(p => /handover/i.test(p) || offered.includes(p))).slice(0, NOTES_MAX)
+}
+
+/**
+ * A handing-over agent's note candidates: the paths its final reply offers (`notePathsIn`, at most NOTES_MAX), then the
+ * ones it offered in messages (`stored`, already capped when kept), each once, `exclude`d left out, `handover` ones first.
+ */
+export const noteCandidates = (answer: string, stored: readonly string[], exclude: readonly string[] = []): string[] => {
+  const all: string[] = []
+  for (const p of [...notePathsIn(answer, exclude), ...stored]) {
+    if (typeof p === 'string' && !exclude.includes(p) && !all.includes(p)) all.push(p)
+  }
+  return handoverFirst(all)
 }
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -284,7 +325,7 @@ export const HANDOVER_CLAUSE = [
   'exact state of files and tests, what is done, what remains, next concrete step, gotchas, and every live',
   'child agent you started with its name, id and state), reply with the path, and end.',
   'If you cannot write to that path, write the note anywhere you can (e.g. your worktree) and give its',
-  'absolute path (no spaces) in your final message instead.',
+  'absolute path (no spaces) in your final message instead, as "HANDED OVER: note at <path>".',
 ].join('\n')
 
 export const handoverMessage = (notePath: string, isRespawned: boolean): string =>

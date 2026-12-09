@@ -51,6 +51,8 @@ import {
   cacheOfStep,
   newRow,
   TTL_MS,
+  notePathsIn,
+  noteCandidates,
 } from './core'
 import type { AgentRow, CacheMark, Shell } from '../types'
 
@@ -241,6 +243,9 @@ describe('prompts', () => {
     expect(HANDOVER_CLAUSE).toContain('If you cannot write to that path')
     expect(HANDOVER_CLAUSE).toContain('absolute path')
   })
+  test('the clause asks for the reply that offers the note', () => {
+    expect(HANDOVER_CLAUSE).toContain('HANDED OVER: note at <path>')
+  })
   test('the roster marks a reported note', () => {
     const md = rosterMarkdown([
       row({ id: 'a', notePath: '/wt/h.md', askedNotePath: '/r/h/a-1.md' }),
@@ -278,6 +283,46 @@ describe('reportedNotePaths', () => {
   test('takes no ~ path, and leaves brief files out in any case', () => {
     expect(reportedNotePaths(['~/notes/h.md'])).toEqual([])
     expect(reportedNotePaths(['/r/h/X-1.BRIEF.MD /r/h/x.md'])).toEqual(['/r/h/x.md'])
+  })
+})
+
+describe('notePathsIn', () => {
+  test('a path on a "HANDED OVER: note at" line', () => {
+    expect(notePathsIn('HANDED OVER: note at /wt/notes.md.')).toEqual(['/wt/notes.md'])
+  })
+  test('a path with handover in it, but not a work file named elsewhere', () => {
+    expect(notePathsIn('Updated /repo/README.md and wrote /wt/handover-x.md')).toEqual(['/wt/handover-x.md'])
+  })
+  test('the line before counts, one line only', () => {
+    expect(notePathsIn('My handover note:\n/wt/n.md\nAlso changed /repo/a.md')).toEqual(['/wt/n.md'])
+  })
+  test('handed over without "note" is no evidence', () => {
+    expect(notePathsIn('Got the HANDOVER but my task was done; report at /wt/reports/P1.md')).toEqual([])
+  })
+  test('exclusions and brief files hold', () => {
+    expect(notePathsIn('HANDED OVER: note at /a/n.md /r/x.brief.md', ['/a/n.md'])).toEqual([])
+  })
+  test('the cap applies to offered paths, not to work files around them', () => {
+    const work = Array.from({ length: 12 }, (_, i) => `/w/f${i}.md`).join(' ')
+    expect(notePathsIn(`Updated ${work}\nHANDED OVER: note at /wt/n.md`)).toEqual(['/wt/n.md'])
+  })
+})
+
+describe('noteCandidates', () => {
+  test('a long reply drops no stored path', () => {
+    const many = Array.from({ length: 12 }, (_, i) => `/p${i + 1}.md`).join(' ')
+    const got = noteCandidates(`HANDED OVER: note at ${many}`, ['/s/notes.md'])
+    expect(got).toContain('/s/notes.md')
+    expect(got.length).toBe(NOTES_MAX + 1)
+  })
+  test('handover paths first, each once, exclusions hold', () => {
+    expect(noteCandidates('HANDED OVER: note at /a/n.md', ['/b/handover.md', '/a/n.md', '/x.md'], ['/x.md'])).toEqual([
+      '/b/handover.md',
+      '/a/n.md',
+    ])
+  })
+  test('a work file in the reply is not a candidate', () => {
+    expect(noteCandidates('Updated /repo/README.md', [])).toEqual([])
   })
 })
 
