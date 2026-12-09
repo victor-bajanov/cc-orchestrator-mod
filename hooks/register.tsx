@@ -10,11 +10,13 @@ import {
   NOTES_MAX,
   activityLine,
   addShell,
+  applyRequests,
   adoptChildren,
   awaitsReplacement,
   backgroundedShell,
   agentToolModel,
   briefPathFor,
+  cacheOfStep,
   ceilingDue,
   ceilingNudge,
   contextOf,
@@ -51,9 +53,14 @@ import {
   watchdogNudge,
   wrapFill,
 } from './core'
+import type { RequestCache } from './core'
 import {
+  CACHE_TICK_MS,
+  CACHE_W,
   LIVE,
   addressFor,
+  cacheCell,
+  cacheTicking,
   capLines,
   ceilingOf,
   chartWidthPx,
@@ -1009,6 +1016,38 @@ async function registeredName($: $, id: string, requested: string | undefined) {
   }
 }
 
+/**
+ * A subagent's cache mark from the engine's lastRequest, read off the step's path. The mark is display data and
+ * changes every step, so it is not saved here: the next step's or sync's save carries it, and after a reload sync
+ * reads it from the list again. Never throws.
+ */
+async function noteRequest($: $, id: string) {
+  try {
+    const info = (await $.agent.list()).find(a => a.id === id)
+    const req = info && (info as { lastRequest?: RequestCache }).lastRequest
+    if (!req) return
+    const rows = await read($, agentsAtom)
+    if (applyRequests(rows, [{ id, lastRequest: req }]) === rows) return
+    await update($, agentsAtom, l => applyRequests(l, [{ id, lastRequest: req }]))
+  } catch {
+    // the mark stays as it was; the next sync tries again
+  }
+}
+
+/** Redraws the mod's surfaces while a cache countdown moves and the tree is shown (a Timeline covers it). Never throws. */
+async function cacheTick($: $) {
+  try {
+    const rows = await read($, agentsAtom)
+    if (!cacheTicking(rows, await $.clock.now(), CACHE_TICK_MS)) return
+    // As the Pane decides: a selected row the collapse leaves visible opens its Timeline over the tree.
+    const hidden = collapseHidden(rows, await read($, collapsedAtom))
+    if (liveSelection(rows.filter(r => !hidden.has(r.id)), await read($, selectedAtom))) return
+    $.ui.invalidate('ui.render')
+  } catch {
+    // the next tick tries again
+  }
+}
+
 /** A respawn that did not start a replacement: marks the gap, saves the brief, and tells the parent, the person and the log. Never throws. */
 async function respawnFailed($: $, old: AgentRow, reason: string) {
   try {
@@ -1613,6 +1652,14 @@ async function sync($: $) {
       changed = true
     }
   }
+  // Each subagent's cache mark from its listed last request: catches a renewal no step of ours saw.
+  // Read first: `update` always writes, and a write the pane read redraws it, so an unchanged sync writes nothing.
+  const requests = listedAgents as readonly { id: string; lastRequest?: RequestCache }[]
+  const current = await read($, agentsAtom)
+  if (applyRequests(current, requests) !== current) {
+    await update($, agentsAtom, l => applyRequests(l, requests))
+    changed = true
+  }
   if (changed) await persist($)
   try {
     // Messages queued by an earlier sync and still undelivered get main to run a hooked turn.
@@ -2093,6 +2140,8 @@ export const register: Register = (on, options) => {
     // A (re)load starts with no handover queued: the state must not say otherwise.
     await update($, queuedAtom, () => false)
     $.clock.every(SYNC_MS, () => void sync($))
+    // Cheap: one read per tick, and a redraw only while some cache countdown moves.
+    $.clock.every(CACHE_TICK_MS, () => void cacheTick($))
     // Runs even with polling off: the shell deadlines ride it too.
     $.clock.every((cfg.shellPollSeconds || 30) * 1000, () => void shellTick($))
     return next(e)
@@ -2205,10 +2254,13 @@ export const register: Register = (on, options) => {
       // finished shells' notices. A stalled handover's step is the same run.
       const newRun = before !== undefined && (['idle', 'done', 'respawn-failed'] as AgentRow['status'][]).includes(before.status)
       const pickUp = (id === 'main' || newRun) && !!before?.shells?.some(s => s.exit !== undefined)
+      // Main's cache mark is derived from its step's usage; a subagent's comes from the engine's list.
+      const ranPatch = id === 'main' ? { ...ran, cache: cacheOfStep(stepStart, res.usage, before?.cache) } : ran
       await update($, agentsAtom, l => {
-        const stepped = patch(recordStep(l, { id, tokens, t: now, tools: res.toolUses.length }), id, ran)
+        const stepped = patch(recordStep(l, { id, tokens, t: now, tools: res.toolUses.length }), id, ranPatch)
         return pickUp ? pickUpShells(stepped, id, undefined, newRun ? stepStart : undefined) : stepped
       })
+      if (id !== 'main') void noteRequest($, id)
       try {
         // When the step's visible text was seen, for the transcript; synchronous, and it can cost the step nothing.
         if (res.answer) stamp(id, textKey('assistant', res.answer), now, true)
@@ -2712,6 +2764,7 @@ export const register: Register = (on, options) => {
               const shows = displayStatus(row, rows)
               const model = modelLabel(row.model ?? row.brief?.model, row.effort)
               const folded = doneMark(row.id)
+              const cache = cacheCell(row, now)
               return [
                 <Box key={`row:${row.id}`} flexDirection="row" paddingLeft={depth * 2} gap={1}>
                   {foldCell(ui, row.id)}
@@ -2724,6 +2777,7 @@ export const register: Register = (on, options) => {
                     <Text color={tone[level(row.tokens, ceiling)]}>
                       {fmtTokens(row.tokens)}/{fmtTokens(ceiling)} {pct}%{' '}
                     </Text>
+                    {cache && <Text color={cache.color}>{cache.text} </Text>}
                     <Text>{statusEmoji(shows, row.id)} </Text>
                     <Text dimColor>{shows}</Text>
                     {viewed === row.id && <Text dimColor> · in view</Text>}
@@ -2784,9 +2838,11 @@ export const register: Register = (on, options) => {
     const MODEL = 17
     // The fold cell: the disclosure glyph (or a space) and a space.
     const FOLD = 2
-    const width = Math.max(8, cols - NAME - 7 - 14 - MODEL)
     const t0 = windowStart(rows, now)
     const ordered = orderRows(visible)
+    // The cache cell: 6 columns padded, plus a space; drawn only when some row has one, so the columns line up.
+    const CACHE = ordered.some(({ row }) => cacheCell(row, now)) ? CACHE_W + 1 : 0
+    const width = Math.max(8, cols - NAME - 7 - 14 - MODEL - CACHE)
     const glyph: Record<DisplayStatus, string> = {
       running: '●',
       waiting: '◐',
@@ -2932,6 +2988,7 @@ export const register: Register = (on, options) => {
             </Text>
           )
           const model = modelLabel(row.model ?? row.brief?.model, row.effort)
+          const cache = CACHE > 0 ? cacheCell(row, now) : undefined
           return [
             <Box key={row.id}>
               <Text>{' '.repeat(indentW)}</Text>
@@ -2943,6 +3000,7 @@ export const register: Register = (on, options) => {
                 {nameCell}
               </Button>
               <Text dimColor={!live}>{fmtTokens(row.tokens).padStart(6)} </Text>
+              {CACHE > 0 && <Text color={cache?.color}>{(cache?.text ?? '').padStart(CACHE_W)} </Text>}
               <Text dimColor>{model.slice(0, MODEL - 1).padEnd(MODEL - 1)} </Text>
               <Text color={live ? tone[level(row.tokens, ceiling)] : 'subtle'}>
                 {timeline(row.samples, width, t0, now, ceiling, live)}
@@ -2954,7 +3012,7 @@ export const register: Register = (on, options) => {
           ]
         })}
         <Text dimColor>
-          {' '.repeat(NAME + 7 + MODEL)}
+          {' '.repeat(NAME + 7 + CACHE + MODEL)}
           {hhmm(t0).padEnd(Math.max(0, width - 5))}
           {hhmm(now)}
         </Text>

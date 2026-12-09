@@ -3,8 +3,8 @@ import type { On } from 'claude-code'
 
 import type { AgentRow } from '../types'
 import { PEEK_TIMEOUT_MS, isOwnCall, isOwnOrigin, isOwnSend, liveSelection } from './register'
-import { expandCap, hhmm, terminalBase } from './view'
-import { ACTIVITY_MAX, HANDOVER_CLAUSE, nameNotice, replacementPrompt } from './core'
+import { CACHE_TICK_MS, expandCap, hhmm, terminalBase } from './view'
+import { ACTIVITY_MAX, HANDOVER_CLAUSE, fmtTokens, nameNotice, replacementPrompt } from './core'
 import { PEEK_DENIED as DENIED, runnerFor } from './view'
 
 const RUN_DIR = '/repo/.orchestrator/S1'
@@ -27,7 +27,17 @@ const world = (on: On) => {
     /** Runs while /clear is in flight, as a turn the person starts before the restart finishes. */
     duringClear: undefined as (() => Promise<unknown>) | undefined,
     /** What `$.agent.list()` answers. */
-    agents: [] as { id: string; name?: string; teammateId?: string; status?: string }[],
+    agents: [] as {
+      id: string
+      name?: string
+      teammateId?: string
+      status?: string
+      lastRequest?: { at: number; model: string; cacheTtl?: '5m' | '1h' }
+    }[],
+    /** When set, each step's usage splits its cache write by lifetime (a newer engine); `creation`/`read` override the totals. */
+    usageCache: undefined as undefined | { e5: number; e1: number; creation?: number; read?: number },
+    /** Each `$.ui.invalidate` event, in order. */
+    invalidates: [] as string[],
     /** The `teammateId` the next `agent.spawn` answers with, once (the list need not give it). */
     nextTeammateId: undefined as string | undefined,
     closed: [] as string[],
@@ -248,6 +258,10 @@ const world = (on: On) => {
     w.toasts.push(e.text)
     return { value: undefined }
   })
+  on('ui.invalidate', ($, e) => {
+    w.invalidates.push(e.event)
+    return { value: undefined }
+  })
   on('ui.copy', ($, e) => {
     if (w.copyFails === 'throw') throw new Error('clipboard broke')
     w.copies.push({ text: e.text, surface: e.surface })
@@ -283,6 +297,12 @@ const world = (on: On) => {
         cache_read_input_tokens: tokens - 10,
         output_tokens: 50,
         model: w.usageModel,
+        ...(w.usageCache && {
+          ephemeral_5m_input_tokens: w.usageCache.e5,
+          ephemeral_1h_input_tokens: w.usageCache.e1,
+          cache_creation_input_tokens: w.usageCache.creation ?? w.usageCache.e5 + w.usageCache.e1,
+          cache_read_input_tokens: w.usageCache.read ?? tokens - 10 - (w.usageCache.creation ?? w.usageCache.e5 + w.usageCache.e1),
+        }),
       },
     }
   })
@@ -6438,11 +6458,13 @@ describe('background shells: grace and ceiling nudges', () => {
     expect(warned('m1')).toHaveLength(1)
   })
 
-  test('shellCeilingMinutes 0 never nudges', { options: { shellCeilingMinutes: 0 } }, async ($, on) => {
+  // A day of 15 s and 30 s timers is ~11,500 waits: well past the default 5 s on a busy machine.
+  test('shellCeilingMinutes 0 never nudges', { options: { shellCeilingMinutes: 0 }, timeoutMs: 20_000 }, async ($, on) => {
     const w = world(on)
     await family($, w)
     await bgBash($, w, 'agent2', 'b1')
-    await poll(w, 24 * 3_600_000)
+    // A day, in 2-hour steps: one 24-hour advance fires more timer waits than the mock clock allows at once.
+    for (let h = 0; h < 24; h += 2) await poll(w, 2 * 3_600_000)
     await drained($, w)
     expect(nudges(w)).toEqual([])
     expect(row(w, 'agent2')!.shells![0]!.ceilingNudged).toBeUndefined()
@@ -7109,5 +7131,255 @@ describe('a replacement started by hand is linked', () => {
     expect(row(w, 'agent2')!.status).toBe('replaced')
     await replace($)
     expect(row(w, 'agent2')!.replacedBy).toBeUndefined()
+  })
+})
+
+describe('prompt cache column', () => {
+  type Drawn = { type: string; props?: Record<string, unknown>; children?: unknown[] }
+  const walk = (n: unknown): Drawn[] =>
+    n && typeof n === 'object' ? [n as Drawn, ...((n as Drawn).children ?? []).flatMap(walk)] : []
+  const own = (n: Drawn): string => (n.children ?? []).filter(c => typeof c === 'string').join('')
+  const textOf = (n: unknown): string =>
+    typeof n === 'string' ? n : n && typeof n === 'object' ? ((n as Drawn).children ?? []).map(textOf).join('') : ''
+  type Ui = Awaited<ReturnType<typeof mountPane>>
+  type Surface = 'terminal' | 'desktop'
+  const CELL = /^(\d+m|<1m|-)\/(5m|1h)$/
+  /** The row's node: the desktop's `agent:<id>` Button, the terminal's row Box keyed by id. */
+  const rowNode = async (ui: Ui, surface: Surface, id: string) =>
+    walk(await ui.drawn()).find(b => b.props?.key === (surface === 'desktop' ? `agent:${id}` : id))!
+  const rowText = async (ui: Ui, surface: Surface, id: string) => textOf(await rowNode(ui, surface, id))
+  /** The row's cache cell, as drawn: its text and colour, or undefined with none. */
+  const cacheText = async (ui: Ui, surface: Surface, id: string) => {
+    const cell = walk(await rowNode(ui, surface, id)).find(b => b.type === 'Text' && CELL.test(own(b).trim()))
+    return cell && { text: own(cell).trim(), color: cell.props?.color }
+  }
+
+  /** Main steps with its cache write split as given; answers the step's send time. */
+  const mainStep = async ($: Engine, w: World, cache: { e5: number; e1: number; creation?: number }) => {
+    w.usageCache = cache
+    const t = w.clock.now()
+    await step($)
+    return t
+  }
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    test(`main shows its derived countdown (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      const t = await mainStep($, w, { e5: 0, e1: 2000 })
+      expect(row(w, 'main')!.cache).toEqual({ at: t, ttl: '1h' })
+      await w.clock.advance(24 * 60_000 + 30_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '35m/1h', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`main's lapsed cache reads red (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await mainStep($, w, { e5: 0, e1: 2000 })
+      await w.clock.advance(61 * 60_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '-/1h', color: 'error' })
+      await ui.unmount()
+    })
+
+    test(`a read-only step renews main's mark (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await mainStep($, w, { e5: 2000, e1: 0 })
+      await w.clock.advance(4 * 60_000)
+      const t = await mainStep($, w, { e5: 0, e1: 0, creation: 0 })
+      expect(row(w, 'main')!.cache).toEqual({ at: t, ttl: '5m' })
+      const ui = await mountPane($, surface)
+      // Without the renewal it would read 1m/5m.
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '5m/5m', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`a subagent takes the engine's lastRequest after its step (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await spawn($, { prompt: 'P', name: 'impl-1' })
+      const t = w.clock.now()
+      w.agents = [{ id: 'agent1', lastRequest: { at: t, model: 'm', cacheTtl: '5m' } }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      // The mark is display data: the next step's own save carries it to state.json.
+      await step($, 'agent1')
+      expect(row(w, 'agent1')!.cache).toEqual({ at: t, ttl: '5m' })
+      await w.clock.advance(2 * 60_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'agent1')).toEqual({ text: '3m/5m', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`sync refreshes a subagent's mark with no step (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await spawn($, { prompt: 'P', name: 'impl-1' })
+      w.agents = [{ id: 'agent1' }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      const before = await mountPane($, surface)
+      expect(await cacheText(before, surface, 'agent1')).toBeUndefined()
+      await before.unmount()
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '1h' } }]
+      await w.clock.advance(30_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'agent1')).toEqual({ text: '59m/1h', color: 'success' })
+      await ui.unmount()
+    })
+
+    test(`no lifetime, no cell, and a later one with none clears it (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await spawn($, { prompt: 'P', name: 'impl-1' })
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm' } }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'agent1')).toBeUndefined()
+      expect(await rowText(ui, surface, 'agent1')).not.toMatch(/\/(5m|1h)/)
+      await ui.unmount()
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '5m' } }]
+      await step($, 'agent1')
+      await w.clock.settle()
+      await step($, 'agent1')
+      expect(row(w, 'agent1')!.cache).toEqual(expect.objectContaining({ ttl: '5m' }))
+      w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm' } }]
+      await w.clock.advance(30_000)
+      expect(row(w, 'agent1')!.cache).toBeUndefined()
+    })
+
+    test(`the countdown moves on a remount (${surface})`, async ($, on) => {
+      const w = world(on)
+      await start($)
+      await mainStep($, w, { e5: 2000, e1: 0 })
+      const first = await mountPane($, surface)
+      expect(await cacheText(first, surface, 'main')).toEqual({ text: '5m/5m', color: 'success' })
+      await first.unmount()
+      await w.clock.advance(2 * 60_000)
+      const ui = await mountPane($, surface)
+      expect(await cacheText(ui, surface, 'main')).toEqual({ text: '3m/5m', color: 'success' })
+      await ui.unmount()
+    })
+  }
+
+  test('terminal: with a mark on some row, a row without one keeps a blank 7-column cell and the timeline narrows', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    w.agents = [{ id: 'agent1' }]
+    await step($, 'agent1')
+    await mainStep($, w, { e5: 0, e1: 2000 })
+    const ui = await mountPane($, 'terminal', 100)
+    const NAME = Math.min(24, Math.max(12, Math.floor(100 * 0.25)))
+    const kids = ((await rowNode(ui, 'terminal', 'agent1')).children as Drawn[]).filter(k => k && typeof k === 'object')
+    const tokensAt = kids.findIndex(k => k.type === 'Text' && own(k).trim() === fmtTokens(row(w, 'agent1')!.tokens))
+    expect(tokensAt).toBeGreaterThan(-1)
+    expect(own(kids[tokensAt + 1]!)).toBe(' '.repeat(7))
+    expect(own(kids[kids.length - 2]!)).toHaveLength(Math.max(8, 100 - NAME - 7 - 14 - 17 - 7))
+    // The time axis starts under the timeline.
+    const axis = walk(await ui.drawn()).find(b => b.type === 'Text' && /^ +\d\d:\d\d/.test(own(b)))!
+    expect(own(axis).match(/^ */)![0]).toHaveLength(NAME + 7 + 7 + 17)
+    await ui.unmount()
+  })
+
+  test('the tick redraws only while a countdown moves', async ($, on) => {
+    const w = world(on)
+    await start($)
+    // Off the ticks' phase (every 15 s from the start), so the lapse falls between two ticks.
+    await w.clock.advance(61_000)
+    expect(w.invalidates).toEqual([])
+    await mainStep($, w, { e5: 2000, e1: 0 })
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toContain('ui.render')
+    // Just past the lapse: the next tick still redraws, so the red -/5m is drawn.
+    await w.clock.advance(5 * 60_000 - CACHE_TICK_MS + 1)
+    w.invalidates.length = 0
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toEqual(['ui.render'])
+    const ui = await mountPane($, 'terminal')
+    expect(await cacheText(ui, 'terminal', 'main')).toEqual({ text: '-/5m', color: 'error' })
+    await ui.unmount()
+    // Then no more.
+    w.invalidates.length = 0
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toEqual([])
+    await w.clock.advance(60_000)
+    expect(w.invalidates).toEqual([])
+  })
+
+  test('the tick skips the redraw while a Timeline covers the tree', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await mainStep($, w, { e5: 2000, e1: 0 })
+    const ui = await mountPane($, 'terminal')
+    await ui.press({ key: 'agent:main' })
+    w.invalidates.length = 0
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toEqual([])
+    // Back to the tree: the countdown is drawn again, so the tick redraws.
+    await ui.press({ key: 'timeline-back' })
+    await w.clock.advance(CACHE_TICK_MS)
+    expect(w.invalidates).toContain('ui.render')
+    await ui.unmount()
+  })
+
+  test("a subagent's new mark costs its step no extra state.json write", async ($, on) => {
+    const w = world(on)
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    w.agents = [{ id: 'agent1' }]
+    await w.clock.settle()
+    let n = w.writes.length
+    await step($, 'agent1')
+    await w.clock.settle()
+    const plain = w.writes.length - n
+    w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '5m' } }]
+    n = w.writes.length
+    await step($, 'agent1')
+    await w.clock.settle()
+    expect(w.writes.length - n).toBe(plain)
+    // The mark is still drawn at once: the pane reads the rows, not state.json.
+    const pane = await mountPane($, 'terminal')
+    expect(await cacheText(pane, 'terminal', 'agent1')).toEqual({ text: '5m/5m', color: 'success' })
+    await pane.unmount()
+  })
+
+  test('a sync whose listed requests match the marks writes no rows', async ($, on) => {
+    const w = world(on)
+    let agentWrites = 0
+    on('state.set', async ($, e, next) => {
+      if ((e as unknown as { key: string }).key === 'agents') agentWrites++
+      return next(e)
+    })
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    w.agents = [{ id: 'agent1', lastRequest: { at: w.clock.now(), model: 'm', cacheTtl: '1h' } }]
+    await step($, 'agent1')
+    await w.clock.advance(30_000)
+    await w.clock.settle()
+    agentWrites = 0
+    await w.clock.advance(30_000)
+    await w.clock.settle()
+    expect(agentWrites).toBe(0)
+  })
+
+  test('a failing agent list after a step throws nothing and leaves no mark', async ($, on) => {
+    const w = world(on)
+    await start($)
+    await spawn($, { prompt: 'P', name: 'impl-1' })
+    await w.clock.settle()
+    const steps = row(w, 'agent1')!.steps
+    const broken = Promise.reject(new Error('list broke'))
+    broken.catch(() => undefined)
+    w.holdList = broken
+    await step($, 'agent1')
+    await w.clock.settle()
+    expect(row(w, 'agent1')!.steps).toBe(steps + 1)
+    expect(row(w, 'agent1')!.cache).toBeUndefined()
+    w.holdList = undefined
   })
 })
