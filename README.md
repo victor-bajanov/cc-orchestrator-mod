@@ -47,6 +47,7 @@ Running agents survive `/clear`. This prompt is how the new context learns about
 - a tree of agents (main, then each agent under its parent); the agent you opened from `/tasks` is shown inverted
 - each row's status glyph and status word in the status colour: running `●` bright green, waiting `◐` teal, idle `○` faint orange, handing over `↻` blue, stalled `!` red, done `✓` faint green, replaced `⤳` grey, respawn failed `✗` red. The colours are theme keys, so they follow your theme
 - each row's model and effort, such as `Sonnet 5.5 med` (the model alone when the engine reports no effort)
+- each row's prompt cache, as time left over its lifetime: `35m/1h`, `3m/5m`, `<1m/5m` under a minute, green while warm; `-/5m` or `-/1h` in red once it has lapsed. A subagent's comes from the engine's record of its last request, main's from its last step that read or wrote the cache. It needs Claude Code 2.1.340 or later; on older engines the column stays empty, main included. A row whose last request named no cache lifetime, or a replaced row, shows nothing. The pane redraws every 15 seconds while a countdown runs
 - click a subagent's name to open its Timeline over the whole pane (see *Timeline* below); `‹ agents`, or `b` with the pane focused, brings the tree back
 - a `▾` before a row with finished agents beneath it (main included) collapses them into `+N done`; the `▸` it becomes expands them again. With the pane focused, `c` collapses or expands main's finished agents
 - each agent's context drawn on one shared time axis, so you can see when each agent was active and how close it is to its limit (green, then amber from 60%, red at the threshold). In the terminal the axis covers the last two hours at most: older readings age out, and an agent that finished before then draws blank
@@ -54,7 +55,7 @@ Running agents survive `/clear`. This prompt is how the new context learns about
 
 *Desktop app.* The pane has:
 - a chart of each agent's context over time, one coloured line per agent, with the limits as dashed red lines; hover a line for the agent's name, context and status
-- a tree of agents, each with its colour, model and effort (such as `Sonnet 5.5 med`), context, and a status emoji before the status word: running 🏃‍♂️ or 🏃‍♀️ (fixed per agent), waiting ⏳, idle 😴, handing over 📝, stalled 🛑, done ✅, replaced ♻️, respawn failed ⚠️
+- a tree of agents, each with its colour, model and effort (such as `Sonnet 5.5 med`), context, prompt cache left (such as `35m/1h`, red `-/5m` once lapsed; as in the terminal), and a status emoji before the status word: running 🏃‍♂️ or 🏃‍♀️ (fixed per agent), waiting ⏳, idle 😴, handing over 📝, stalled 🛑, done ✅, replaced ♻️, respawn failed ⚠️
 - click a subagent to open its Timeline over the whole pane, chart and tree included (see *Timeline* below); `‹ agents`, or `b` with the pane focused, brings them back. Main opens its own Timeline the same way
 - a `▾` before a row with finished agents beneath it collapses them into `+N done`, and their lines leave the chart; the `▸` it becomes expands them again. With the pane focused, `c` collapses or expands main's finished agents
 - the agent open in the main view is marked *in view* and its line highlighted
